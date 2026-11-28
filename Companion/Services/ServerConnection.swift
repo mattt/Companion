@@ -494,35 +494,11 @@ actor MCPServerConnections: ServerConnecting {
             #if os(macOS)
                 let command = server.configuration.command ?? ""
                 let args = server.configuration.arguments ?? []
-                var env = ProcessInfo.processInfo.environment
-
-                let homePath = FileManager.default.homeDirectoryForCurrentUser.path
-                env["PATH"] = [
-                    "/opt/homebrew/opt/postgresql@17/bin",
-                    "/opt/homebrew/bin",
-                    "/opt/homebrew/sbin",
-                    "/opt/homebrew/opt/asdf/libexec/bin",
-                    "/usr/local/bin",
-                    "/usr/bin",
-                    "/bin",
-                    "/usr/sbin",
-                    "/sbin",
-                    "/usr/local/sbin",
-                    "/opt/local/bin",
-                    "/opt/local/sbin",
-                    "\(homePath)/.local/bin",
-                    "\(homePath)/.cargo/bin",
-                    "\(homePath)/.asdf/shims",
-                    "\(homePath)/.pyenv/shims",
-                    "\(homePath)/.rbenv/shims",
-                    "\(homePath)/.bun/bin",
-                ].joined(separator: ":")
-
-                if let customEnv = server.configuration.env {
-                    for (key, value) in customEnv {
-                        env[key] = value
-                    }
-                }
+                let env = ServerEnvironment.make(
+                    processEnvironment: ProcessInfo.processInfo.environment,
+                    home: FileManager.default.homeDirectoryForCurrentUser.path,
+                    serverEnvironment: server.configuration.env
+                )
 
                 let shellCommand =
                     args.isEmpty ? command : "\(command) \(args.joined(separator: " "))"
