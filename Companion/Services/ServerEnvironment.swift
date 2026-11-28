@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 
 /// The environment for a local (STDIO) server process.
 ///
@@ -96,5 +97,43 @@ enum ServerEnvironment {
             environment[name] = value
         }
         return environment
+    }
+}
+
+/// Splits a stream of bytes into lines of text.
+///
+/// A local server's standard error arrives in chunks
+/// that can end in the middle of a line.
+/// The buffer keeps the incomplete part until the rest arrives.
+final class StandardErrorLineBuffer: Sendable {
+    private let pending = Mutex(Data())
+
+    /// Adds bytes and returns the lines that they complete.
+    func append(_ data: Data) -> [String] {
+        pending.withLock { pending in
+            pending.append(data)
+            var lines: [String] = []
+            while let newline = pending.firstIndex(of: UInt8(ascii: "\n")) {
+                let line = pending[pending.startIndex..<newline]
+                pending.removeSubrange(pending.startIndex...newline)
+                lines.append(Self.text(line))
+            }
+            return lines.filter { !$0.isEmpty }
+        }
+    }
+
+    /// Returns the incomplete last line, if there is one, and empties the buffer.
+    func flush() -> String? {
+        pending.withLock { pending in
+            let line = Self.text(pending)
+            pending.removeAll()
+            return line.isEmpty ? nil : line
+        }
+    }
+
+    private static func text(_ data: Data) -> String {
+        var line = String(decoding: data, as: UTF8.self)
+        if line.hasSuffix("\r") { line.removeLast() }
+        return line
     }
 }

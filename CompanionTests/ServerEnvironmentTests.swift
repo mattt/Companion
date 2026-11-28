@@ -80,3 +80,14 @@ struct ServerEnvironmentTests {
         #expect(environment["API_KEY"] == "server-value")
     }
 }
+
+@Suite("Standard error line buffer")
+struct StandardErrorLineBufferTests {
+    @Test func joinsLinesAcrossChunks() {
+        let buffer = StandardErrorLineBuffer()
+        #expect(buffer.append(Data("Missing API_K".utf8)) == [])
+        #expect(buffer.append(Data("EY\r\nstarting\n\npartial".utf8)) == ["Missing API_KEY", "starting"])
+        #expect(buffer.flush() == "partial")
+        #expect(buffer.flush() == nil)
+    }
+}

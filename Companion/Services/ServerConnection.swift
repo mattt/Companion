@@ -455,6 +455,36 @@ actor MCPServerConnections: ServerConnecting {
         }
     }
 
+    #if os(macOS)
+        /// Returns a pipe that adds each line a local server writes
+        /// to its standard error to the server's log, in order.
+        private func standardErrorPipe(serverID: String) -> Pipe {
+            let pipe = Pipe()
+            let buffer = StandardErrorLineBuffer()
+            let (lines, continuation) = AsyncStream.makeStream(of: String.self)
+
+            pipe.fileHandleForReading.readabilityHandler = { fileHandle in
+                let data = fileHandle.availableData
+                if data.isEmpty {
+                    fileHandle.readabilityHandler = nil
+                    if let line = buffer.flush() { continuation.yield(line) }
+                    continuation.finish()
+                } else {
+                    for line in buffer.append(data) { continuation.yield(line) }
+                }
+            }
+
+            Task { [weak self] in
+                for await line in lines {
+                    let message = ServerLogMessage(
+                        level: .info, logger: "stderr", data: .string(line))
+                    await self?.emit(.logMessage(serverID: serverID, message: message))
+                }
+            }
+            return pipe
+        }
+    #endif
+
     /// Creates a client and transport for the server configuration,
     /// performs the MCP handshake, and fetches the initial lists.
     /// A failure to fetch one list does not fail the connection.
@@ -514,7 +544,14 @@ actor MCPServerConnections: ServerConnecting {
                     fileURLWithPath: FileManager.default.currentDirectoryPath)
                 process.standardInput = stdInPipe
                 process.standardOutput = stdOutPipe
-                process.standardError = Pipe()
+                // A server's standard error goes to its log, where a server that fails
+                // at launch, such as for a missing variable, can explain why.
+                // A draft connection test has no log of its own, so its output is discarded.
+                if draft == nil {
+                    process.standardError = standardErrorPipe(serverID: server.id)
+                } else {
+                    process.standardError = FileHandle.nullDevice
+                }
 
                 let input = FileDescriptor(
                     rawValue: stdOutPipe.fileHandleForReading.fileDescriptor)
