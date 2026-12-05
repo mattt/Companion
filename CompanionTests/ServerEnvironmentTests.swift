@@ -246,6 +246,27 @@ struct StandardErrorReaderTests {
         #expect(reader.isClosed)
     }
 
+    @Test func closingAfterAWaitReturnsWhileADeliveryStaysSuspended() async throws {
+        let reader = StandardErrorReader()
+        let recorder = BatchRecorder()
+        recorder.isBlocked = true
+        reader.start(deliver: recorder.deliver)
+        try reader.pipe.fileHandleForWriting.write(contentsOf: Data("waiting\n".utf8))
+        try reader.pipe.fileHandleForWriting.close()
+        try await waitUntil("the delivery starts") { recorder.batches.count == 1 }
+
+        let hasReturned = Flag()
+        let closing = Task {
+            await reader.close(afterWaitingUpTo: .milliseconds(200))
+            hasReturned.set()
+        }
+        try await waitUntil("the close returns", timeout: .seconds(3)) { hasReturned.isSet }
+        #expect(reader.isClosed)
+
+        recorder.isBlocked = false
+        await closing.value
+    }
+
     @Test func closingAfterAWaitStopsWhenTheWriteEndStaysOpen() async throws {
         let reader = StandardErrorReader()
         let recorder = BatchRecorder()
@@ -301,8 +322,15 @@ struct StandardErrorReaderTests {
 
 /// Records the batches that a standard error reader delivers,
 /// and can hold a delivery to act as a busy interface.
+/// A held delivery ignores cancellation, as a wait for the main actor does.
 final class BatchRecorder: Sendable {
-    private let state = Mutex<(batches: [StandardErrorReader.Batch], isBlocked: Bool)>(([], false))
+    private struct State {
+        var batches: [StandardErrorReader.Batch] = []
+        var isBlocked = false
+        var heldDeliveries: [CheckedContinuation<Void, Never>] = []
+    }
+
+    private let state = Mutex(State())
 
     var batches: [StandardErrorReader.Batch] {
         state.withLock { $0.batches }
@@ -318,15 +346,35 @@ final class BatchRecorder: Sendable {
 
     var isBlocked: Bool {
         get { state.withLock { $0.isBlocked } }
-        set { state.withLock { $0.isBlocked = newValue } }
+        set {
+            let held = state.withLock { state in
+                state.isBlocked = newValue
+                defer { if !newValue { state.heldDeliveries = [] } }
+                return newValue ? [] : state.heldDeliveries
+            }
+            for delivery in held { delivery.resume() }
+        }
     }
 
     @Sendable func deliver(_ batch: StandardErrorReader.Batch) async {
-        state.withLock { $0.batches.append(batch) }
-        while isBlocked {
-            try? await Task.sleep(for: .milliseconds(5))
+        await withCheckedContinuation { continuation in
+            let isHeld = state.withLock { state in
+                state.batches.append(batch)
+                if state.isBlocked { state.heldDeliveries.append(continuation) }
+                return state.isBlocked
+            }
+            if !isHeld { continuation.resume() }
         }
     }
+}
+
+/// A flag that one task sets and another reads.
+final class Flag: Sendable {
+    private let value = Mutex(false)
+
+    var isSet: Bool { value.withLock { $0 } }
+
+    func set() { value.withLock { $0 = true } }
 }
 
 func waitUntil(

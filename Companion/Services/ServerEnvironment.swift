@@ -291,6 +291,9 @@ final class StandardErrorReader: Sendable {
         var queue: StandardErrorQueue
         var deliveryTask: Task<Void, Never>?
         var isClosed = false
+        /// Whether the delivery task has delivered its last batch.
+        var isDeliveryFinished = false
+        var deliveryWaiters: [UUID: CheckedContinuation<Void, Never>] = [:]
     }
 
     private let state: Mutex<State>
@@ -333,6 +336,7 @@ final class StandardErrorReader: Sendable {
                 if let batch = takeBatch() { await deliver(batch) }
             }
             if let batch = takeBatch() { await deliver(batch) }
+            finishDelivery()
         }
         state.withLock { $0.deliveryTask = task }
     }
@@ -353,18 +357,45 @@ final class StandardErrorReader: Sendable {
     /// and the delivery of the last lines, and then closes the reader.
     ///
     /// A connection that fails waits, so that the log can show why the server stopped.
+    /// The wait ends at the deadline even if a delivery is still suspended,
+    /// such as on a busy main actor.
     func close(afterWaitingUpTo timeout: Duration) async {
-        if let task = state.withLock({ $0.deliveryTask }) {
+        if state.withLock({ $0.deliveryTask != nil }) {
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { await task.value }
+                group.addTask { await self.waitForDeliveryToFinish() }
                 group.addTask { try? await Task.sleep(for: timeout) }
                 await group.next()
-                // Closing cancels the delivery task, so the first child also ends.
-                close()
+                // Both children end when cancelled.
                 group.cancelAll()
             }
         }
         close()
+    }
+
+    private func finishDelivery() {
+        let waiters = state.withLock { state in
+            state.isDeliveryFinished = true
+            defer { state.deliveryWaiters = [:] }
+            return Array(state.deliveryWaiters.values)
+        }
+        for waiter in waiters { waiter.resume() }
+    }
+
+    /// Returns when the delivery task has finished or the calling task is cancelled.
+    private func waitForDeliveryToFinish() async {
+        let id = UUID()
+        await withTaskCancellationHandler {
+            await withCheckedContinuation { continuation in
+                let isDone = state.withLock { state in
+                    if state.isDeliveryFinished || Task.isCancelled { return true }
+                    state.deliveryWaiters[id] = continuation
+                    return false
+                }
+                if isDone { continuation.resume() }
+            }
+        } onCancel: {
+            state.withLock { $0.deliveryWaiters.removeValue(forKey: id) }?.resume()
+        }
     }
 
     private func enqueue(_ lines: [String]) {
