@@ -31,7 +31,7 @@ concurrency:
   cancel-in-progress: false
 
 env:
-  DEVELOPER_DIR: "/Applications/Xcode_26.0.app/Contents/Developer"
+  DEVELOPER_DIR: "/Applications/Xcode_26.6.app/Contents/Developer"
   TEAM_ID: TTY35UM57S
   SIGNING_CERTIFICATE: "Developer ID Application: dododo, LLC (TTY35UM57S)"
   SPARKLE_VERSION: "2.10.1"
