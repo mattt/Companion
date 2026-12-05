@@ -186,22 +186,24 @@ struct StandardErrorReaderTests {
         try await waitUntil("both lines arrive") { recorder.lines == ["first", "second"] }
     }
 
-    @Test func seesTheEndOfStandardErrorWhenAProcessExits() async throws {
-        let reader = StandardErrorReader()
-        let recorder = BatchRecorder()
-        reader.start(deliver: recorder.deliver)
+    #if os(macOS)
+        @Test func seesTheEndOfStandardErrorWhenAProcessExits() async throws {
+            let reader = StandardErrorReader()
+            let recorder = BatchRecorder()
+            reader.start(deliver: recorder.deliver)
 
-        // The second line has no newline, so it arrives only at the end of the stream,
-        // which needs the process to close Companion's copy of the write end.
-        let process = Process()
-        process.executableURL = URL(fileURLWithPath: "/bin/sh")
-        process.arguments = ["-c", "printf 'first\\nsecond' >&2"]
-        process.environment = [:]
-        process.standardError = reader.pipe
-        try process.run()
+            // The second line has no newline, so it arrives only at the end of the stream,
+            // which needs the process to close Companion's copy of the write end.
+            let process = Process()
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            process.arguments = ["-c", "printf 'first\\nsecond' >&2"]
+            process.environment = [:]
+            process.standardError = reader.pipe
+            try process.run()
 
-        try await waitUntil("both lines arrive") { recorder.lines == ["first", "second"] }
-    }
+            try await waitUntil("both lines arrive") { recorder.lines == ["first", "second"] }
+        }
+    #endif
 
     @Test func restartDropsOutputFromTheEarlierConnection() async throws {
         // Both readers deliver to one recorder, as both connections
@@ -267,33 +269,35 @@ struct StandardErrorReaderTests {
     }
 }
 
-@Suite("Local server launch", .timeLimit(.minutes(1)))
-struct LocalServerProcessTests {
-    /// A server launch must replace Companion's environment.
-    /// The test sets a variable in Companion's own environment;
-    /// a launch that inherits that environment passes the variable to the server.
-    @Test func launchesInTheLimitedEnvironmentAndReadsStandardError() async throws {
-        let name = "COMPANION_TEST_PARENT_VARIABLE"
-        setenv(name, "inherited from Companion", 1)
-        defer { unsetenv(name) }
+#if os(macOS)
+    @Suite("Local server launch", .timeLimit(.minutes(1)))
+    struct LocalServerProcessTests {
+        /// A server launch must replace Companion's environment.
+        /// The test sets a variable in Companion's own environment;
+        /// a launch that inherits that environment passes the variable to the server.
+        @Test func launchesInTheLimitedEnvironmentAndReadsStandardError() async throws {
+            let name = "COMPANION_TEST_PARENT_VARIABLE"
+            setenv(name, "inherited from Companion", 1)
+            defer { unsetenv(name) }
 
-        let reader = StandardErrorReader()
-        let recorder = BatchRecorder()
-        reader.start(deliver: recorder.deliver)
+            let reader = StandardErrorReader()
+            let recorder = BatchRecorder()
+            reader.start(deliver: recorder.deliver)
 
-        let launched = try LocalServerProcess.launch(
-            command: "printf '%s\\n%s\\n' \"${\(name)-unset}\" \"$SERVER_VARIABLE\" >&2",
-            arguments: [],
-            serverEnvironment: ["SERVER_VARIABLE": "from the server settings"],
-            standardError: reader
-        )
+            let launched = try LocalServerProcess.launch(
+                command: "printf '%s\\n%s\\n' \"${\(name)-unset}\" \"$SERVER_VARIABLE\" >&2",
+                arguments: [],
+                serverEnvironment: ["SERVER_VARIABLE": "from the server settings"],
+                standardError: reader
+            )
 
-        try await waitUntil("both lines arrive") { recorder.lines.count == 2 }
-        #expect(recorder.lines == ["unset", "from the server settings"])
-        try await waitUntil("the process exits") { !launched.process.isRunning }
-        #expect(launched.process.terminationStatus == 0)
+            try await waitUntil("both lines arrive") { recorder.lines.count == 2 }
+            #expect(recorder.lines == ["unset", "from the server settings"])
+            try await waitUntil("the process exits") { !launched.process.isRunning }
+            #expect(launched.process.terminationStatus == 0)
+        }
     }
-}
+#endif
 
 /// Records the batches that a standard error reader delivers,
 /// and can hold a delivery to act as a busy interface.
