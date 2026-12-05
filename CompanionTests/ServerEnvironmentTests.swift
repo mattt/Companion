@@ -219,6 +219,7 @@ struct StandardErrorReaderTests {
         // started still holds the write end and keeps writing.
         oldReader.close()
         let newReader = StandardErrorReader()
+        defer { newReader.close() }
         newReader.start(deliver: log.deliver)
         try oldWriter.write(contentsOf: Data("old late\n".utf8))
         try newReader.pipe.fileHandleForWriting.write(contentsOf: Data("new\n".utf8))

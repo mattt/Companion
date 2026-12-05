@@ -16,6 +16,7 @@ actor FakeServerConnection: ServerConnecting {
     var startupStandardError: [String] = []
 
     private(set) var connectCalls: [String] = []
+    private(set) var connectAttemptIDs: [UUID] = []
     private(set) var disconnectCalls: [String] = []
     private(set) var testCalls: [(server: Companion.Server, settings: ServerConnectionSettings)] = []
     private(set) var cancelledTest = false
@@ -47,11 +48,16 @@ actor FakeServerConnection: ServerConnecting {
     func setTools(_ tools: [MCP.Tool]) { self.tools = tools }
     func setStartupStandardError(_ lines: [String]) { startupStandardError = lines }
 
-    func connect(_ server: Companion.Server) async throws -> ServerConnectionResult {
+    func connect(_ server: Companion.Server, attemptID: UUID) async throws
+        -> ServerConnectionResult
+    {
         connectCalls.append(server.id)
+        connectAttemptIDs.append(attemptID)
         if !startupStandardError.isEmpty {
             let batch = StandardErrorReader.Batch(lines: startupStandardError, droppedLineCount: 0)
-            await emit(.logMessages(serverID: server.id, messages: batch.logMessages))
+            await emit(
+                .standardError(
+                    serverID: server.id, attemptID: attemptID, messages: batch.logMessages))
         }
         if connectDelay > .zero {
             try await Task.sleep(for: connectDelay)
@@ -612,8 +618,11 @@ struct ServerStoreTests {
         #expect(overflow.logMessages.count == limit)
         #expect(overflow.lines.count + overflow.droppedLineCount == 2_000)
 
+        let attemptID = try #require(await connection.connectAttemptIDs.last)
         for batch in [first, overflow] {
-            await connection.emit(.logMessages(serverID: serverID, messages: batch.logMessages))
+            await connection.emit(
+                .standardError(
+                    serverID: serverID, attemptID: attemptID, messages: batch.logMessages))
         }
 
         let log = try #require(store.server(id: serverID)?.logMessages)
@@ -623,6 +632,83 @@ struct ServerStoreTests {
         #expect(log.first?.text.hasPrefix("Skipped \(overflow.droppedLineCount) lines") == true)
         #expect(log.dropFirst().first?.text == "line \(overflow.droppedLineCount)")
         #expect(log.last?.text == "line 1999")
+    }
+
+    @Test func replacementDuringAPendingHandshakeDropsTheOldStandardError() async throws {
+        let connection = FakeServerConnection()
+        await connection.setConnectDelay(.seconds(30))
+        let store = makeStore(connection: connection)
+        try await eventuallyAsync("event handler registered") {
+            await connection.hasEventHandler
+        }
+
+        store.addServer(name: "Slow", configuration: .init(stdio: "slow-server"))
+        let oldServer = try #require(store.servers.first)
+        try await eventuallyAsync("the first attempt starts") {
+            await connection.connectAttemptIDs.count == 1
+        }
+
+        // The old handshake is still pending when the server is removed and added again.
+        store.removeServer(id: oldServer.id)
+        store.addServer(name: "Slow", configuration: .init(stdio: "slow-server"))
+        let newServer = try #require(store.servers.first)
+        #expect(newServer.id == oldServer.id)
+        try await eventuallyAsync("the second attempt starts") {
+            await connection.connectAttemptIDs.count == 2
+        }
+        let attempts = await connection.connectAttemptIDs
+
+        await connection.emit(
+            .standardError(
+                serverID: newServer.id, attemptID: attempts[0], messages: stderr("old")))
+        await connection.emit(
+            .standardError(
+                serverID: newServer.id, attemptID: attempts[1], messages: stderr("new")))
+
+        #expect(store.server(id: newServer.id)?.logMessages.map(\.text) == ["new"])
+        store.disconnect(serverID: newServer.id)
+    }
+
+    @Test func restartDropsABatchThatWaitsForDelivery() async throws {
+        let connection = FakeServerConnection()
+        let (store, serverID) = try await connectedStore(connection: connection)
+        let oldAttempt = try #require(await connection.connectAttemptIDs.last)
+
+        // The batch is on its way to the main actor when the restart begins.
+        let lateBatch = Task {
+            await connection.emit(
+                .standardError(serverID: serverID, attemptID: oldAttempt, messages: stderr("old")))
+        }
+        store.restart(serverID: serverID)
+        await lateBatch.value
+
+        try await eventuallyAsync("the new attempt starts") {
+            await connection.connectAttemptIDs.count == 2
+        }
+        try await eventually("the server reconnects") {
+            store.server(id: serverID)?.status == .connected
+        }
+        let newAttempt = try #require(await connection.connectAttemptIDs.last)
+        await connection.emit(
+            .standardError(serverID: serverID, attemptID: newAttempt, messages: stderr("new")))
+
+        #expect(store.server(id: serverID)?.logMessages.map(\.text) == ["new"])
+    }
+
+    @Test func disconnectDropsStandardErrorFromTheEndedAttempt() async throws {
+        let connection = FakeServerConnection()
+        let (store, serverID) = try await connectedStore(connection: connection)
+        let attempt = try #require(await connection.connectAttemptIDs.last)
+
+        store.disconnect(serverID: serverID)
+        await connection.emit(
+            .standardError(serverID: serverID, attemptID: attempt, messages: stderr("late")))
+
+        #expect(store.server(id: serverID)?.logMessages.isEmpty == true)
+    }
+
+    private func stderr(_ line: String) -> [ServerLogMessage] {
+        [ServerLogMessage(level: .info, logger: "stderr", data: .string(line))]
     }
 
     @Test func resourceUpdatedEventMarksResourceAndReadClearsIt() async throws {

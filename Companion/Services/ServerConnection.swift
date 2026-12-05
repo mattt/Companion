@@ -34,7 +34,10 @@ enum ServerEvent: Sendable {
     case resourceUpdated(serverID: String, uri: String)
     case logMessage(serverID: String, message: ServerLogMessage)
     /// Messages that Companion makes from a local server's standard error.
-    case logMessages(serverID: String, messages: [ServerLogMessage])
+    ///
+    /// `attemptID` identifies the connection attempt that launched the server.
+    /// `ServerStore` adds the messages only while that attempt is current.
+    case standardError(serverID: String, attemptID: UUID, messages: [ServerLogMessage])
     case elicitationCompleted(serverID: String, elicitationId: String)
 }
 
@@ -65,7 +68,11 @@ protocol ServerConnecting: Sendable {
     /// from the same source, so events cannot pile up faster than they are handled.
     func setEventHandler(_ handler: (@Sendable (ServerEvent) async -> Void)?) async
 
-    func connect(_ server: Server) async throws -> ServerConnectionResult
+    /// Connects to a server.
+    ///
+    /// - Parameter attemptID: An identity for this connection attempt,
+    ///   which the connection sends with each event from the server's standard error.
+    func connect(_ server: Server, attemptID: UUID) async throws -> ServerConnectionResult
     func disconnect(serverID: String) async
     func testConnection(_ server: Server, settings: ServerConnectionSettings) async throws
     func ping(serverID: String) async throws
@@ -147,8 +154,8 @@ actor MCPServerConnections: ServerConnecting {
         await eventHandler?(event)
     }
 
-    func connect(_ server: Server) async throws -> ServerConnectionResult {
-        let (connection, result) = try await performConnection(server)
+    func connect(_ server: Server, attemptID: UUID) async throws -> ServerConnectionResult {
+        let (connection, result) = try await performConnection(server, attemptID: attemptID)
 
         do {
             try Task.checkCancellation()
@@ -171,7 +178,7 @@ actor MCPServerConnections: ServerConnecting {
     }
 
     func testConnection(_ server: Server, settings: ServerConnectionSettings) async throws {
-        let (connection, _) = try await performConnection(server, draft: settings)
+        let (connection, _) = try await performConnection(server, attemptID: nil, draft: settings)
         await tearDown(connection)
     }
 
@@ -479,31 +486,37 @@ actor MCPServerConnections: ServerConnecting {
     #if os(macOS)
         /// Returns a reader that adds each line a local server writes
         /// to its standard error to the server's log, in order.
-        private func standardErrorReader(serverID: String) -> StandardErrorReader {
+        private func standardErrorReader(serverID: String, attemptID: UUID) -> StandardErrorReader {
             let reader = StandardErrorReader()
             reader.start { [weak self, weak reader] batch in
                 guard let reader else { return }
-                await self?.deliverStandardError(batch, serverID: serverID, from: reader)
+                await self?.deliverStandardError(
+                    batch, serverID: serverID, attemptID: attemptID, from: reader)
             }
             return reader
         }
 
-        /// Adds a batch to the server's log unless its connection has ended.
+        /// Sends a batch to the server's log unless teardown has closed its reader.
         ///
-        /// The check runs on the actor, where teardown closes the reader,
-        /// so a batch from an earlier connection cannot reach the log after a restart.
+        /// The store also checks `attemptID` when it adds the messages,
+        /// which covers a batch that is still on its way when the attempt ends.
         private func deliverStandardError(
-            _ batch: StandardErrorReader.Batch, serverID: String, from reader: StandardErrorReader
+            _ batch: StandardErrorReader.Batch, serverID: String, attemptID: UUID,
+            from reader: StandardErrorReader
         ) async {
             guard !reader.isClosed else { return }
-            await emit(.logMessages(serverID: serverID, messages: batch.logMessages))
+            await emit(
+                .standardError(
+                    serverID: serverID, attemptID: attemptID, messages: batch.logMessages))
         }
     #endif
 
     /// Creates a client and transport for the server configuration,
     /// performs the MCP handshake, and fetches the initial lists.
     /// A failure to fetch one list does not fail the connection.
-    private func performConnection(_ server: Server, draft: ServerConnectionSettings? = nil) async throws
+    private func performConnection(
+        _ server: Server, attemptID: UUID?, draft: ServerConnectionSettings? = nil
+    ) async throws
         -> (LiveConnection, ServerConnectionResult)
     {
         Logger.connection.info("Connecting to server '\(server.name, privacy: .public)'")
@@ -540,7 +553,9 @@ actor MCPServerConnections: ServerConnecting {
                 // A server's standard error goes to its log, where a server that fails
                 // at launch, such as for a missing variable, can explain why.
                 // A draft connection test has no log of its own, so its output is discarded.
-                let standardError = draft == nil ? standardErrorReader(serverID: server.id) : nil
+                let standardError = attemptID.map {
+                    standardErrorReader(serverID: server.id, attemptID: $0)
+                }
                 let launched: LocalServerProcess
                 do {
                     launched = try LocalServerProcess.launch(

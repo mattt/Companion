@@ -44,6 +44,12 @@ final class ServerStore {
     private var refreshTasks: [String: Task<Void, Never>] = [:]
     private var listRefreshTasks: [String: Task<Void, Never>] = [:]
 
+    /// The current connection attempt for each server.
+    /// The log drops standard error from any other attempt,
+    /// such as an attempt that a disconnect, restart, or removal ended,
+    /// even when a new server has the same ID.
+    private var connectionAttempts: [String: UUID] = [:]
+
     init(
         connection: (any ServerConnecting)? = nil,
         configStore: any ServerConfigStoring = FileServerConfigStore(),
@@ -158,6 +164,7 @@ final class ServerStore {
         }
 
         if configurationChanged {
+            connectionAttempts[id] = nil
             Task {
                 await connection.disconnect(serverID: id)
                 if let i = index(of: id) {
@@ -177,6 +184,7 @@ final class ServerStore {
     func removeServer(id: String) {
         connectTasks[id]?.cancel()
         connectTasks[id] = nil
+        connectionAttempts[id] = nil
         refreshTasks[id]?.cancel()
         refreshTasks[id] = nil
         for key in listRefreshTasks.keys where key.hasPrefix("\(id):") {
@@ -211,6 +219,8 @@ final class ServerStore {
         guard !servers[idx].status.isConnected, connectTasks[serverID] == nil else { return }
 
         let server = servers[idx]
+        let attemptID = UUID()
+        connectionAttempts[serverID] = attemptID
         servers[idx].isConnecting = true
         servers[idx].status = .connecting
         servers[idx].errorMessage = nil
@@ -218,7 +228,7 @@ final class ServerStore {
         connectTasks[serverID] = Task { [weak self] in
             guard let self else { return }
             do {
-                let result = try await connection.connect(server)
+                let result = try await connection.connect(server, attemptID: attemptID)
                 guard !Task.isCancelled, let i = index(of: serverID) else {
                     await connection.disconnect(serverID: serverID)
                     finishConnect(serverID: serverID)
@@ -266,6 +276,7 @@ final class ServerStore {
     func disconnect(serverID: String) {
         connectTasks[serverID]?.cancel()
         connectTasks[serverID] = nil
+        connectionAttempts[serverID] = nil
         refreshTasks[serverID]?.cancel()
         refreshTasks[serverID] = nil
         for key in listRefreshTasks.keys where key.hasPrefix("\(serverID):") {
@@ -320,6 +331,7 @@ final class ServerStore {
     }
 
     func restart(serverID: String) {
+        connectionAttempts[serverID] = nil
         Task {
             await connection.disconnect(serverID: serverID)
             if let i = index(of: serverID) {
@@ -397,7 +409,8 @@ final class ServerStore {
             }
         case .logMessage(let serverID, let message):
             appendLogMessages([message], serverID: serverID)
-        case .logMessages(let serverID, let messages):
+        case .standardError(let serverID, let attemptID, let messages):
+            guard connectionAttempts[serverID] == attemptID else { return }
             appendLogMessages(messages, serverID: serverID)
         case .elicitationCompleted(let serverID, let elicitationId):
             Logger.server.info(
