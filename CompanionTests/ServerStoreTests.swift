@@ -595,6 +595,36 @@ struct ServerStoreTests {
         #expect(message.text == "careful")
     }
 
+    @Test func logKeepsTheWarningAboutDroppedStandardError() async throws {
+        let connection = FakeServerConnection()
+        let (store, serverID) = try await connectedStore(connection: connection)
+        let limit = ServerStore.maxLogMessages
+
+        // Ten lines are delivered, and then 2,000 lines arrive at once,
+        // more than the queue holds.
+        var queue = StandardErrorQueue(maxLines: limit)
+        queue.append((0..<10).map { "early \($0)" })
+        let firstBatch = queue.takeBatch()
+        let first = try #require(firstBatch)
+        queue.append((0..<2_000).map { "line \($0)" })
+        let overflowBatch = queue.takeBatch()
+        let overflow = try #require(overflowBatch)
+        #expect(overflow.logMessages.count == limit)
+        #expect(overflow.lines.count + overflow.droppedLineCount == 2_000)
+
+        for batch in [first, overflow] {
+            await connection.emit(.logMessages(serverID: serverID, messages: batch.logMessages))
+        }
+
+        let log = try #require(store.server(id: serverID)?.logMessages)
+        #expect(log.count == limit)
+        #expect(log.first?.logger == "Companion")
+        #expect(log.first?.level == .warning)
+        #expect(log.first?.text.hasPrefix("Skipped \(overflow.droppedLineCount) lines") == true)
+        #expect(log.dropFirst().first?.text == "line \(overflow.droppedLineCount)")
+        #expect(log.last?.text == "line 1999")
+    }
+
     @Test func resourceUpdatedEventMarksResourceAndReadClearsIt() async throws {
         let connection = FakeServerConnection()
         let (store, serverID) = try await connectedStore(connection: connection)

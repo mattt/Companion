@@ -219,13 +219,51 @@ final class StandardErrorLineBuffer: Sendable {
     }
 }
 
+/// Lines of standard error that wait for delivery.
+///
+/// The queue holds at most ``maxLines`` lines.
+/// When it is full, it drops the oldest lines and counts them.
+/// After a drop, it keeps one place for the warning about the drop,
+/// so a batch and its warning fit in ``maxLines`` log messages.
+struct StandardErrorQueue: Sendable {
+    /// The most lines that wait, including the warning about dropped lines.
+    let maxLines: Int
+    private(set) var lines: [String] = []
+    /// The number of lines dropped since the last batch.
+    private(set) var droppedLineCount = 0
+
+    init(maxLines: Int) {
+        precondition(maxLines > 1)
+        self.maxLines = maxLines
+    }
+
+    mutating func append(_ newLines: [String]) {
+        lines.append(contentsOf: newLines)
+        var overflow = lines.count - maxLines
+        if overflow > 0 || droppedLineCount > 0 {
+            overflow = lines.count - (maxLines - 1)
+        }
+        if overflow > 0 {
+            lines.removeFirst(overflow)
+            droppedLineCount += overflow
+        }
+    }
+
+    /// Removes and returns the waiting lines, or `nil` if nothing waits.
+    mutating func takeBatch() -> StandardErrorReader.Batch? {
+        guard !lines.isEmpty || droppedLineCount > 0 else { return nil }
+        let batch = StandardErrorReader.Batch(lines: lines, droppedLineCount: droppedLineCount)
+        lines = []
+        droppedLineCount = 0
+        return batch
+    }
+}
+
 /// Reads a local server's standard error and delivers its lines in batches.
 ///
 /// The reader takes data from the pipe as soon as it arrives,
 /// so a server never blocks on a full pipe.
-/// Lines wait in a queue until the previous batch has been delivered.
-/// The queue holds at most ``maxPendingLines`` lines;
-/// when it is full, the reader drops the oldest lines and counts them.
+/// Lines wait in a ``StandardErrorQueue`` until the previous batch has been delivered.
 ///
 /// The connection that starts a server owns its reader
 /// and closes it when the connection ends.
@@ -239,9 +277,6 @@ final class StandardErrorReader: Sendable {
         var droppedLineCount: Int
     }
 
-    /// The most lines that wait for delivery.
-    let maxPendingLines: Int
-
     /// The pipe to use as the server's standard error.
     ///
     /// Pass the pipe itself, not its write end, to `Process`,
@@ -253,17 +288,21 @@ final class StandardErrorReader: Sendable {
     private let signal: AsyncStream<Void>.Continuation
 
     private struct State {
-        var lines: [String] = []
-        var droppedLineCount = 0
+        var queue: StandardErrorQueue
         var deliveryTask: Task<Void, Never>?
         var isClosed = false
     }
 
-    private let state = Mutex(State())
+    private let state: Mutex<State>
 
+    /// Creates a reader.
+    ///
+    /// - Parameters:
+    ///   - maxLineLength: The most bytes of one line that the reader keeps.
+    ///   - maxPendingLines: The most lines that wait for delivery,
+    ///     including the warning about dropped lines.
     init(maxLineLength: Int = 8192, maxPendingLines: Int = 500) {
-        precondition(maxPendingLines > 0)
-        self.maxPendingLines = maxPendingLines
+        state = Mutex(State(queue: StandardErrorQueue(maxLines: maxPendingLines)))
         buffer = StandardErrorLineBuffer(maxLineLength: maxLineLength)
         (signals, signal) = AsyncStream.makeStream(
             of: Void.self, bufferingPolicy: .bufferingNewest(1))
@@ -302,8 +341,7 @@ final class StandardErrorReader: Sendable {
     func close() {
         let task = state.withLock { state in
             state.isClosed = true
-            state.lines = []
-            state.droppedLineCount = 0
+            state.queue = StandardErrorQueue(maxLines: state.queue.maxLines)
             return state.deliveryTask
         }
         pipe.fileHandleForReading.readabilityHandler = nil
@@ -333,25 +371,15 @@ final class StandardErrorReader: Sendable {
         guard !lines.isEmpty else { return }
         state.withLock { state in
             guard !state.isClosed else { return }
-            state.lines.append(contentsOf: lines)
-            let overflow = state.lines.count - maxPendingLines
-            if overflow > 0 {
-                state.lines.removeFirst(overflow)
-                state.droppedLineCount += overflow
-            }
+            state.queue.append(lines)
         }
         signal.yield()
     }
 
     private func takeBatch() -> Batch? {
         state.withLock { state in
-            guard !state.isClosed, !state.lines.isEmpty || state.droppedLineCount > 0 else {
-                return nil
-            }
-            let batch = Batch(lines: state.lines, droppedLineCount: state.droppedLineCount)
-            state.lines = []
-            state.droppedLineCount = 0
-            return batch
+            guard !state.isClosed else { return nil }
+            return state.queue.takeBatch()
         }
     }
 }

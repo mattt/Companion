@@ -169,7 +169,7 @@ struct StandardErrorReaderTests {
         }
 
         let batches = recorder.batches
-        #expect(batches.allSatisfy { $0.lines.count <= 100 })
+        #expect(batches.allSatisfy { $0.logMessages.count <= 100 })
         #expect(recorder.droppedLineCount > 0)
         #expect(recorder.lines.count + recorder.droppedLineCount == lineCount)
         #expect(recorder.lines == recorder.lines.sorted { lineNumber($0) < lineNumber($1) })
