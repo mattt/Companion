@@ -107,6 +107,7 @@ actor MCPServerConnections: ServerConnecting {
         let transport: any MCP.Transport
         #if os(macOS)
             var process: Process?
+            var standardError: StandardErrorReader?
         #endif
         var tools: [MCP.Tool] = []
         var prompts: [MCP.Prompt] = []
@@ -324,13 +325,27 @@ actor MCPServerConnections: ServerConnecting {
         return connection
     }
 
-    private func tearDown(_ connection: LiveConnection) async {
+    /// Ends a connection and stops its server process.
+    ///
+    /// - Parameter waitingForStandardError: Whether to wait briefly for
+    ///   the last lines of a local server's standard error,
+    ///   so that the log can show why a connection failed.
+    private func tearDown(_ connection: LiveConnection, waitingForStandardError: Bool = false)
+        async
+    {
         connection.isConnected = false
         await connection.client.disconnect()
         await connection.transport.disconnect()
         #if os(macOS)
             if let process = connection.process, process.isRunning {
                 process.terminate()
+            }
+            if let reader = connection.standardError {
+                if waitingForStandardError {
+                    await reader.close(afterWaitingUpTo: .seconds(1))
+                } else {
+                    reader.close()
+                }
             }
         #endif
     }
@@ -466,11 +481,22 @@ actor MCPServerConnections: ServerConnecting {
         /// to its standard error to the server's log, in order.
         private func standardErrorReader(serverID: String) -> StandardErrorReader {
             let reader = StandardErrorReader()
-            reader.start { [weak self] batch in
-                await self?.emit(
-                    .logMessages(serverID: serverID, messages: batch.logMessages))
+            reader.start { [weak self, weak reader] batch in
+                guard let reader else { return }
+                await self?.deliverStandardError(batch, serverID: serverID, from: reader)
             }
             return reader
+        }
+
+        /// Adds a batch to the server's log unless its connection has ended.
+        ///
+        /// The check runs on the actor, where teardown closes the reader,
+        /// so a batch from an earlier connection cannot reach the log after a restart.
+        private func deliverStandardError(
+            _ batch: StandardErrorReader.Batch, serverID: String, from reader: StandardErrorReader
+        ) async {
+            guard !reader.isClosed else { return }
+            await emit(.logMessages(serverID: serverID, messages: batch.logMessages))
         }
     #endif
 
@@ -536,8 +562,9 @@ actor MCPServerConnections: ServerConnecting {
                 // A server's standard error goes to its log, where a server that fails
                 // at launch, such as for a missing variable, can explain why.
                 // A draft connection test has no log of its own, so its output is discarded.
-                if draft == nil {
-                    process.standardError = standardErrorReader(serverID: server.id).pipe
+                let standardError = draft == nil ? standardErrorReader(serverID: server.id) : nil
+                if let standardError {
+                    process.standardError = standardError.pipe
                 } else {
                     process.standardError = FileHandle.nullDevice
                 }
@@ -550,8 +577,14 @@ actor MCPServerConnections: ServerConnecting {
                 transport = StdioTransport(input: input, output: output)
                 connection = LiveConnection(client: client, transport: transport)
                 connection.process = process
+                connection.standardError = standardError
 
-                try process.run()
+                do {
+                    try process.run()
+                } catch {
+                    standardError?.close()
+                    throw error
+                }
             #else
                 throw ServerConnectionError.stdioNotSupported
             #endif
@@ -667,7 +700,7 @@ actor MCPServerConnections: ServerConnecting {
             Logger.connection.error(
                 "Connection failed for '\(server.name, privacy: .public)': \(error.localizedDescription, privacy: .public)"
             )
-            await tearDown(connection)
+            await tearDown(connection, waitingForStandardError: true)
             throw error
         }
     }

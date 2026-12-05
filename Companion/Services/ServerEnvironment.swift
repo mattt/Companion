@@ -213,6 +213,11 @@ final class StandardErrorLineBuffer: Sendable {
 /// Lines wait in a queue until the previous batch has been delivered.
 /// The queue holds at most ``maxPendingLines`` lines;
 /// when it is full, the reader drops the oldest lines and counts them.
+///
+/// The connection that starts a server owns its reader
+/// and closes it when the connection ends.
+/// A closed reader delivers nothing more,
+/// even if a process that the server started keeps the pipe open.
 final class StandardErrorReader: Sendable {
     /// Lines that the reader delivers together.
     struct Batch: Sendable, Equatable {
@@ -238,6 +243,7 @@ final class StandardErrorReader: Sendable {
         var lines: [String] = []
         var droppedLineCount = 0
         var deliveryTask: Task<Void, Never>?
+        var isClosed = false
     }
 
     private let state = Mutex(State())
@@ -248,6 +254,11 @@ final class StandardErrorReader: Sendable {
         buffer = StandardErrorLineBuffer(maxLineLength: maxLineLength)
         (signals, signal) = AsyncStream.makeStream(
             of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    }
+
+    /// Whether the owner has closed the reader.
+    var isClosed: Bool {
+        state.withLock { $0.isClosed }
     }
 
     /// Starts reading the pipe and calls `deliver` with each batch, in order.
@@ -274,9 +285,41 @@ final class StandardErrorReader: Sendable {
         state.withLock { $0.deliveryTask = task }
     }
 
+    /// Stops reading the pipe and delivering lines, and discards waiting lines.
+    func close() {
+        let task = state.withLock { state in
+            state.isClosed = true
+            state.lines = []
+            state.droppedLineCount = 0
+            return state.deliveryTask
+        }
+        pipe.fileHandleForReading.readabilityHandler = nil
+        signal.finish()
+        task?.cancel()
+    }
+
+    /// Waits up to `timeout` for the end of the stream
+    /// and the delivery of the last lines, and then closes the reader.
+    ///
+    /// A connection that fails waits, so that the log can show why the server stopped.
+    func close(afterWaitingUpTo timeout: Duration) async {
+        if let task = state.withLock({ $0.deliveryTask }) {
+            await withTaskGroup(of: Void.self) { group in
+                group.addTask { await task.value }
+                group.addTask { try? await Task.sleep(for: timeout) }
+                await group.next()
+                // Closing cancels the delivery task, so the first child also ends.
+                close()
+                group.cancelAll()
+            }
+        }
+        close()
+    }
+
     private func enqueue(_ lines: [String]) {
         guard !lines.isEmpty else { return }
         state.withLock { state in
+            guard !state.isClosed else { return }
             state.lines.append(contentsOf: lines)
             let overflow = state.lines.count - maxPendingLines
             if overflow > 0 {
@@ -289,7 +332,9 @@ final class StandardErrorReader: Sendable {
 
     private func takeBatch() -> Batch? {
         state.withLock { state in
-            guard !state.lines.isEmpty || state.droppedLineCount > 0 else { return nil }
+            guard !state.isClosed, !state.lines.isEmpty || state.droppedLineCount > 0 else {
+                return nil
+            }
             let batch = Batch(lines: state.lines, droppedLineCount: state.droppedLineCount)
             state.lines = []
             state.droppedLineCount = 0

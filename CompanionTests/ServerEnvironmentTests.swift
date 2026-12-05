@@ -182,6 +182,65 @@ struct StandardErrorReaderTests {
         try await waitUntil("both lines arrive") { recorder.lines == ["first", "second"] }
     }
 
+    @Test func restartDropsOutputFromTheEarlierConnection() async throws {
+        // Both readers deliver to one recorder, as both connections
+        // of a restarted server deliver to one server log.
+        let log = BatchRecorder()
+        let oldReader = StandardErrorReader()
+        oldReader.start(deliver: log.deliver)
+        let oldWriter = oldReader.pipe.fileHandleForWriting
+        try oldWriter.write(contentsOf: Data("old early\n".utf8))
+        try await waitUntil("the old connection's line arrives") { log.lines == ["old early"] }
+
+        // Teardown closes the old reader, but a process that the old server
+        // started still holds the write end and keeps writing.
+        oldReader.close()
+        let newReader = StandardErrorReader()
+        newReader.start(deliver: log.deliver)
+        try oldWriter.write(contentsOf: Data("old late\n".utf8))
+        try newReader.pipe.fileHandleForWriting.write(contentsOf: Data("new\n".utf8))
+
+        try await waitUntil("the new connection's line arrives") { log.lines.contains("new") }
+        try await Task.sleep(for: .milliseconds(200))
+        try oldWriter.write(contentsOf: Data("old later\n".utf8))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(log.lines == ["old early", "new"])
+        #expect(oldReader.isClosed)
+        #expect(!newReader.isClosed)
+        try oldWriter.close()
+    }
+
+    @Test func closingAfterAWaitDeliversTheLastLines() async throws {
+        let reader = StandardErrorReader()
+        let recorder = BatchRecorder()
+        reader.start(deliver: recorder.deliver)
+
+        try reader.pipe.fileHandleForWriting.write(contentsOf: Data("Missing API_KEY\nexit".utf8))
+        try reader.pipe.fileHandleForWriting.close()
+        await reader.close(afterWaitingUpTo: .seconds(5))
+
+        #expect(recorder.lines == ["Missing API_KEY", "exit"])
+        #expect(reader.isClosed)
+    }
+
+    @Test func closingAfterAWaitStopsWhenTheWriteEndStaysOpen() async throws {
+        let reader = StandardErrorReader()
+        let recorder = BatchRecorder()
+        reader.start(deliver: recorder.deliver)
+        let writer = reader.pipe.fileHandleForWriting
+        try writer.write(contentsOf: Data("starting\n".utf8))
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        await reader.close(afterWaitingUpTo: .milliseconds(300))
+        #expect(clock.now - start < .seconds(5))
+
+        try writer.write(contentsOf: Data("still running\n".utf8))
+        try await Task.sleep(for: .milliseconds(200))
+        #expect(recorder.lines == ["starting"])
+        try writer.close()
+    }
+
     private func lineNumber(_ line: String) -> Int {
         Int(line.dropFirst("line ".count)) ?? -1
     }
