@@ -267,6 +267,34 @@ struct StandardErrorReaderTests {
     }
 }
 
+@Suite("Local server launch", .timeLimit(.minutes(1)))
+struct LocalServerProcessTests {
+    /// A server launch must replace Companion's environment.
+    /// The test sets a variable in Companion's own environment;
+    /// a launch that inherits that environment passes the variable to the server.
+    @Test func launchesInTheLimitedEnvironmentAndReadsStandardError() async throws {
+        let name = "COMPANION_TEST_PARENT_VARIABLE"
+        setenv(name, "inherited from Companion", 1)
+        defer { unsetenv(name) }
+
+        let reader = StandardErrorReader()
+        let recorder = BatchRecorder()
+        reader.start(deliver: recorder.deliver)
+
+        let launched = try LocalServerProcess.launch(
+            command: "printf '%s\\n%s\\n' \"${\(name)-unset}\" \"$SERVER_VARIABLE\" >&2",
+            arguments: [],
+            serverEnvironment: ["SERVER_VARIABLE": "from the server settings"],
+            standardError: reader
+        )
+
+        try await waitUntil("both lines arrive") { recorder.lines.count == 2 }
+        #expect(recorder.lines == ["unset", "from the server settings"])
+        try await waitUntil("the process exits") { !launched.process.isRunning }
+        #expect(launched.process.terminationStatus == 0)
+    }
+}
+
 /// Records the batches that a standard error reader delivers,
 /// and can hold a delivery to act as a busy interface.
 final class BatchRecorder: Sendable {

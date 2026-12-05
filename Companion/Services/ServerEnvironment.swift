@@ -355,3 +355,61 @@ final class StandardErrorReader: Sendable {
         }
     }
 }
+
+#if os(macOS)
+    /// A running local server process and the pipes that connect to it.
+    struct LocalServerProcess {
+        let process: Process
+        /// The pipe that Companion writes MCP messages to.
+        let standardInput: Pipe
+        /// The pipe that Companion reads MCP messages from.
+        let standardOutput: Pipe
+
+        /// Starts a local server through `/bin/sh -c`
+        /// in the environment from ``ServerEnvironment/make(processEnvironment:home:serverEnvironment:)``.
+        ///
+        /// - Parameters:
+        ///   - command: The command, which the shell interprets.
+        ///   - arguments: Arguments that follow the command, separated by spaces.
+        ///   - serverEnvironment: The server's own variables from its settings.
+        ///   - standardError: The reader for the server's standard error,
+        ///     or `nil` to discard it.
+        ///   - processEnvironment: Companion's own environment.
+        ///   - home: The home directory to use when `processEnvironment` has no valid `HOME`.
+        static func launch(
+            command: String,
+            arguments: [String],
+            serverEnvironment: [String: String]?,
+            standardError: StandardErrorReader?,
+            processEnvironment: [String: String] = ProcessInfo.processInfo.environment,
+            home: String = FileManager.default.homeDirectoryForCurrentUser.path
+        ) throws -> LocalServerProcess {
+            let process = Process()
+            let standardInput = Pipe()
+            let standardOutput = Pipe()
+
+            process.executableURL = URL(fileURLWithPath: "/bin/sh")
+            let shellCommand =
+                arguments.isEmpty ? command : "\(command) \(arguments.joined(separator: " "))"
+            process.arguments = ["-c", shellCommand]
+            process.environment = ServerEnvironment.make(
+                processEnvironment: processEnvironment,
+                home: home,
+                serverEnvironment: serverEnvironment
+            )
+            process.currentDirectoryURL = URL(
+                fileURLWithPath: FileManager.default.currentDirectoryPath)
+            process.standardInput = standardInput
+            process.standardOutput = standardOutput
+            if let standardError {
+                process.standardError = standardError.pipe
+            } else {
+                process.standardError = FileHandle.nullDevice
+            }
+
+            try process.run()
+            return LocalServerProcess(
+                process: process, standardInput: standardInput, standardOutput: standardOutput)
+        }
+    }
+#endif

@@ -537,54 +537,32 @@ actor MCPServerConnections: ServerConnecting {
         switch server.configuration.transportType {
         case .stdio:
             #if os(macOS)
-                let command = server.configuration.command ?? ""
-                let args = server.configuration.arguments ?? []
-                let env = ServerEnvironment.make(
-                    processEnvironment: ProcessInfo.processInfo.environment,
-                    home: FileManager.default.homeDirectoryForCurrentUser.path,
-                    serverEnvironment: server.configuration.env
-                )
-
-                let shellCommand =
-                    args.isEmpty ? command : "\(command) \(args.joined(separator: " "))"
-
-                let process = Process()
-                let stdInPipe = Pipe()
-                let stdOutPipe = Pipe()
-
-                process.executableURL = URL(fileURLWithPath: "/bin/sh")
-                process.arguments = ["-c", shellCommand]
-                process.environment = env
-                process.currentDirectoryURL = URL(
-                    fileURLWithPath: FileManager.default.currentDirectoryPath)
-                process.standardInput = stdInPipe
-                process.standardOutput = stdOutPipe
                 // A server's standard error goes to its log, where a server that fails
                 // at launch, such as for a missing variable, can explain why.
                 // A draft connection test has no log of its own, so its output is discarded.
                 let standardError = draft == nil ? standardErrorReader(serverID: server.id) : nil
-                if let standardError {
-                    process.standardError = standardError.pipe
-                } else {
-                    process.standardError = FileHandle.nullDevice
-                }
-
-                let input = FileDescriptor(
-                    rawValue: stdOutPipe.fileHandleForReading.fileDescriptor)
-                let output = FileDescriptor(
-                    rawValue: stdInPipe.fileHandleForWriting.fileDescriptor)
-
-                transport = StdioTransport(input: input, output: output)
-                connection = LiveConnection(client: client, transport: transport)
-                connection.process = process
-                connection.standardError = standardError
-
+                let launched: LocalServerProcess
                 do {
-                    try process.run()
+                    launched = try LocalServerProcess.launch(
+                        command: server.configuration.command ?? "",
+                        arguments: server.configuration.arguments ?? [],
+                        serverEnvironment: server.configuration.env,
+                        standardError: standardError
+                    )
                 } catch {
                     standardError?.close()
                     throw error
                 }
+
+                let input = FileDescriptor(
+                    rawValue: launched.standardOutput.fileHandleForReading.fileDescriptor)
+                let output = FileDescriptor(
+                    rawValue: launched.standardInput.fileHandleForWriting.fileDescriptor)
+
+                transport = StdioTransport(input: input, output: output)
+                connection = LiveConnection(client: client, transport: transport)
+                connection.process = launched.process
+                connection.standardError = standardError
             #else
                 throw ServerConnectionError.stdioNotSupported
             #endif
