@@ -139,6 +139,19 @@ struct Server: Identifiable, Hashable, Equatable, Codable, Sendable {
     var subscribedResourceURIs: Set<String> = []
     var updatedResourceURIs: Set<String> = []
 
+    /// Whether the server log has anything to show:
+    /// a server that supports MCP logging, or captured messages,
+    /// such as standard error from a server that failed to start.
+    var showsLog: Bool {
+        capabilities?.logging != nil || !logMessages.isEmpty
+    }
+
+    /// Whether Companion can ask the server for a minimum log level,
+    /// which needs a connected server that supports MCP logging.
+    var acceptsLogLevel: Bool {
+        status.isConnected && capabilities?.logging != nil
+    }
+
     init(id: String? = nil, name: String, configuration: Configuration) {
         self.id = id ?? "\(name)|\(configuration)".sha256Hash
         self.name = name

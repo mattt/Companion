@@ -12,6 +12,8 @@ actor FakeServerConnection: ServerConnecting {
     var connectDelay: Duration = .zero
     var tools: [MCP.Tool]
     var completionValues: [String] = ["alpha", "alpine"]
+    /// Lines that the fake reports as standard error while it connects.
+    var startupStandardError: [String] = []
 
     private(set) var connectCalls: [String] = []
     private(set) var disconnectCalls: [String] = []
@@ -43,9 +45,14 @@ actor FakeServerConnection: ServerConnecting {
     func setConnectDelay(_ delay: Duration) { connectDelay = delay }
     func setConnectError(_ error: (any Error)?) { connectError = error }
     func setTools(_ tools: [MCP.Tool]) { self.tools = tools }
+    func setStartupStandardError(_ lines: [String]) { startupStandardError = lines }
 
     func connect(_ server: Companion.Server) async throws -> ServerConnectionResult {
         connectCalls.append(server.id)
+        if !startupStandardError.isEmpty {
+            let batch = StandardErrorReader.Batch(lines: startupStandardError, droppedLineCount: 0)
+            await emit(.logMessages(serverID: server.id, messages: batch.logMessages))
+        }
         if connectDelay > .zero {
             try await Task.sleep(for: connectDelay)
         }
@@ -397,6 +404,49 @@ struct ServerStoreTests {
         let failed = try #require(store.server(id: server.id))
         #expect(failed.status == .error("boom"))
         #expect(failed.isConnecting == false)
+    }
+
+    @Test func connectFailureKeepsStandardErrorInTheLog() async throws {
+        let connection = FakeServerConnection()
+        await connection.setStartupStandardError(["Missing API_KEY"])
+        await connection.setConnectError(
+            NSError(
+                domain: "Fake", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "boom"]))
+        let store = makeStore(connection: connection)
+        try await eventuallyAsync("event handler registered") {
+            await connection.hasEventHandler
+        }
+
+        store.addServer(name: "Bad", configuration: .init(stdio: "nope"))
+        let server = try #require(store.servers.first)
+        try await eventually("server reports error") {
+            store.server(id: server.id)?.errorMessage == "boom"
+        }
+
+        let failed = try #require(store.server(id: server.id))
+        #expect(failed.logMessages.map(\.text) == ["Missing API_KEY"])
+        #expect(failed.logMessages.first?.logger == "stderr")
+        #expect(failed.showsLog)
+        #expect(!failed.acceptsLogLevel)
+    }
+
+    @Test func logLevelNeedsAConnectedServerWithMCPLogging() {
+        var server = Companion.Server(name: "Log", configuration: .init(stdio: "log-server"))
+        #expect(!server.showsLog)
+
+        server.logMessages = [
+            ServerLogMessage(level: .info, logger: "stderr", data: .string("starting"))
+        ]
+        server.status = .connected
+        #expect(server.showsLog)
+        #expect(!server.acceptsLogLevel)
+
+        server.capabilities = MCP.Server.Capabilities(logging: .init())
+        #expect(server.acceptsLogLevel)
+
+        server.status = .disconnected
+        #expect(!server.acceptsLogLevel)
     }
 
     @Test func cancellingOneConnectDoesNotCancelAnother() async throws {
