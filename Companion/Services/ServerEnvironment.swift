@@ -46,8 +46,9 @@ enum ServerEnvironment {
     /// An app that starts from Finder gets a minimal `PATH`,
     /// so Companion adds the usual locations of package managers
     /// and version managers.
-    static func searchPath(home: String) -> String {
-        [
+    /// Without a home directory, the path has only the system-wide locations.
+    static func searchPath(home: String?) -> String {
+        var directories = [
             "/opt/homebrew/bin",
             "/opt/homebrew/sbin",
             "/opt/homebrew/opt/asdf/libexec/bin",
@@ -59,6 +60,9 @@ enum ServerEnvironment {
             "/usr/local/sbin",
             "/opt/local/bin",
             "/opt/local/sbin",
+        ]
+        guard let home else { return directories.joined(separator: ":") }
+        directories += [
             "\(home)/.local/bin",
             "\(home)/.cargo/bin",
             "\(home)/.local/share/mise/shims",
@@ -69,14 +73,22 @@ enum ServerEnvironment {
             "\(home)/.bun/bin",
             "\(home)/.deno/bin",
             "\(home)/.orbstack/bin",
-        ].joined(separator: ":")
+        ]
+        return directories.joined(separator: ":")
+    }
+
+    /// Returns `home` if it can form directories in `PATH`:
+    /// an absolute path with no colon, which would split a directory in two.
+    static func validHome(_ home: String?) -> String? {
+        guard let home, home.hasPrefix("/"), !home.contains(":") else { return nil }
+        return home
     }
 
     /// Returns the environment for a local server.
     ///
     /// - Parameters:
     ///   - processEnvironment: Companion's own environment.
-    ///   - home: The home directory, used when `processEnvironment` has no `HOME`.
+    ///   - home: The home directory, used when `processEnvironment` has no valid `HOME`.
     ///   - serverEnvironment: The server's own variables from its settings.
     static func make(
         processEnvironment: [String: String],
@@ -91,7 +103,8 @@ enum ServerEnvironment {
             }
         }
 
-        environment["PATH"] = searchPath(home: processEnvironment["HOME"] ?? home)
+        environment["PATH"] = searchPath(
+            home: validHome(environment["HOME"]) ?? validHome(home))
 
         for (name, value) in serverEnvironment ?? [:] {
             environment[name] = value

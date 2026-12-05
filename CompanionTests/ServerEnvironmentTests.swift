@@ -66,6 +66,27 @@ struct ServerEnvironmentTests {
         #expect(environment["HOME"] == nil)
     }
 
+    @Test(arguments: ["", "relative/home", "/Users/te:st", "() { :; }"])
+    func usesFallbackHomeWhenHomeIsInvalid(home: String) throws {
+        let environment = ServerEnvironment.make(
+            processEnvironment: ["HOME": home], home: "/fallback", serverEnvironment: nil)
+        let directories = try #require(environment["PATH"]).split(separator: ":")
+        #expect(directories.contains("/fallback/.local/bin"))
+        #expect(directories.allSatisfy { $0.hasPrefix("/") })
+        #expect(!directories.contains { $0.hasPrefix("/Users/te") })
+    }
+
+    @Test(arguments: ["", "relative/home", "/Users/te:st"])
+    func omitsHomeDirectoriesWithoutAValidHome(fallback: String) throws {
+        let environment = ServerEnvironment.make(
+            processEnvironment: ["HOME": "relative"], home: fallback, serverEnvironment: nil)
+        let directories = try #require(environment["PATH"]).split(separator: ":")
+        #expect(directories.contains("/usr/bin"))
+        #expect(directories.allSatisfy { $0.hasPrefix("/") && !$0.hasSuffix("/.local/bin") })
+        #expect(!directories.contains { $0.hasPrefix("/Users/te") })
+        #expect(directories.count == ServerEnvironment.searchPath(home: nil).split(separator: ":").count)
+    }
+
     @Test func serverVariablesOverrideAndAdd() {
         let environment = ServerEnvironment.make(
             processEnvironment: processEnvironment,
