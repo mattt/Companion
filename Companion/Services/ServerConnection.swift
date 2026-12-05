@@ -33,6 +33,8 @@ enum ServerEvent: Sendable {
     case resourcesListChanged(serverID: String)
     case resourceUpdated(serverID: String, uri: String)
     case logMessage(serverID: String, message: ServerLogMessage)
+    /// Messages that Companion makes from a local server's standard error.
+    case logMessages(serverID: String, messages: [ServerLogMessage])
     case elicitationCompleted(serverID: String, elicitationId: String)
 }
 
@@ -57,7 +59,11 @@ struct ToolProgress: Sendable {
 /// it asks the connection type to connect, disconnect, and call.
 /// Tests can substitute a fake that conforms to this protocol.
 protocol ServerConnecting: Sendable {
-    func setEventHandler(_ handler: (@Sendable (ServerEvent) -> Void)?) async
+    /// Sets the function that handles server events.
+    ///
+    /// A connection waits for the handler to return before it sends the next event
+    /// from the same source, so events cannot pile up faster than they are handled.
+    func setEventHandler(_ handler: (@Sendable (ServerEvent) async -> Void)?) async
 
     func connect(_ server: Server) async throws -> ServerConnectionResult
     func disconnect(serverID: String) async
@@ -116,7 +122,7 @@ actor MCPServerConnections: ServerConnecting {
     }
 
     private var connections: [String: LiveConnection] = [:]
-    private var eventHandler: (@Sendable (ServerEvent) -> Void)?
+    private var eventHandler: (@Sendable (ServerEvent) async -> Void)?
 
     private let featureHandler: (any ClientFeatureHandling)?
     private let keychain: KeychainStore
@@ -132,12 +138,12 @@ actor MCPServerConnections: ServerConnecting {
         self.settingsStore = settingsStore
     }
 
-    func setEventHandler(_ handler: (@Sendable (ServerEvent) -> Void)?) {
+    func setEventHandler(_ handler: (@Sendable (ServerEvent) async -> Void)?) {
         eventHandler = handler
     }
 
-    private func emit(_ event: ServerEvent) {
-        eventHandler?(event)
+    private func emit(_ event: ServerEvent) async {
+        await eventHandler?(event)
     }
 
     func connect(_ server: Server) async throws -> ServerConnectionResult {
@@ -456,32 +462,15 @@ actor MCPServerConnections: ServerConnecting {
     }
 
     #if os(macOS)
-        /// Returns a pipe that adds each line a local server writes
+        /// Returns a reader that adds each line a local server writes
         /// to its standard error to the server's log, in order.
-        private func standardErrorPipe(serverID: String) -> Pipe {
-            let pipe = Pipe()
-            let buffer = StandardErrorLineBuffer()
-            let (lines, continuation) = AsyncStream.makeStream(of: String.self)
-
-            pipe.fileHandleForReading.readabilityHandler = { fileHandle in
-                let data = fileHandle.availableData
-                if data.isEmpty {
-                    fileHandle.readabilityHandler = nil
-                    if let line = buffer.flush() { continuation.yield(line) }
-                    continuation.finish()
-                } else {
-                    for line in buffer.append(data) { continuation.yield(line) }
-                }
+        private func standardErrorReader(serverID: String) -> StandardErrorReader {
+            let reader = StandardErrorReader()
+            reader.start { [weak self] batch in
+                await self?.emit(
+                    .logMessages(serverID: serverID, messages: batch.logMessages))
             }
-
-            Task { [weak self] in
-                for await line in lines {
-                    let message = ServerLogMessage(
-                        level: .info, logger: "stderr", data: .string(line))
-                    await self?.emit(.logMessage(serverID: serverID, message: message))
-                }
-            }
-            return pipe
+            return reader
         }
     #endif
 
@@ -548,7 +537,7 @@ actor MCPServerConnections: ServerConnecting {
                 // at launch, such as for a missing variable, can explain why.
                 // A draft connection test has no log of its own, so its output is discarded.
                 if draft == nil {
-                    process.standardError = standardErrorPipe(serverID: server.id)
+                    process.standardError = standardErrorReader(serverID: server.id).pipe
                 } else {
                     process.standardError = FileHandle.nullDevice
                 }
@@ -716,6 +705,29 @@ actor MCPServerConnections: ServerConnecting {
             authorizationDelegate: OAuthBrowserPresenter()
         )
         return OAuthAuthorizer(configuration: configuration, tokenStorage: tokenStorage)
+    }
+}
+
+// MARK: - Standard error
+
+extension StandardErrorReader.Batch {
+    /// The server log messages for the batch,
+    /// with a warning first when the reader dropped lines.
+    var logMessages: [ServerLogMessage] {
+        var messages: [ServerLogMessage] = []
+        if droppedLineCount > 0 {
+            let lines = droppedLineCount == 1 ? "line" : "lines"
+            messages.append(
+                ServerLogMessage(
+                    level: .warning, logger: "Companion",
+                    data: .string(
+                        "Skipped \(droppedLineCount) \(lines) of standard error that arrived faster than the log could show them."
+                    )))
+        }
+        for line in lines {
+            messages.append(ServerLogMessage(level: .info, logger: "stderr", data: .string(line)))
+        }
+        return messages
     }
 }
 

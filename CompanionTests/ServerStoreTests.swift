@@ -23,16 +23,16 @@ actor FakeServerConnection: ServerConnecting {
     private(set) var unsubscribedURIs: [String] = []
     private(set) var rootsChangedCalls: [String] = []
 
-    private var eventHandler: (@Sendable (ServerEvent) -> Void)?
+    private var eventHandler: (@Sendable (ServerEvent) async -> Void)?
 
     var hasEventHandler: Bool { eventHandler != nil }
 
-    func setEventHandler(_ handler: (@Sendable (ServerEvent) -> Void)?) async {
+    func setEventHandler(_ handler: (@Sendable (ServerEvent) async -> Void)?) async {
         eventHandler = handler
     }
 
-    func emit(_ event: ServerEvent) {
-        eventHandler?(event)
+    func emit(_ event: ServerEvent) async {
+        await eventHandler?(event)
     }
 
     init(result: ServerConnectionResult = .stub) {

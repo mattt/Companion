@@ -69,10 +69,7 @@ final class ServerStore {
         let liveConnection = self.connection
         Task { [weak self] in
             await liveConnection.setEventHandler { [weak self] event in
-                let store = self
-                Task { @MainActor in
-                    store?.handleServerEvent(event)
-                }
+                await self?.handleServerEvent(event)
             }
         }
     }
@@ -399,25 +396,33 @@ final class ServerStore {
                 servers[i].updatedResourceURIs.insert(uri)
             }
         case .logMessage(let serverID, let message):
-            if let i = index(of: serverID) {
-                servers[i].logMessages.append(message)
-                if servers[i].logMessages.count > 500 {
-                    servers[i].logMessages.removeFirst(
-                        servers[i].logMessages.count - 500)
-                }
-            }
+            appendLogMessages([message], serverID: serverID)
+        case .logMessages(let serverID, let messages):
+            appendLogMessages(messages, serverID: serverID)
         case .elicitationCompleted(let serverID, let elicitationId):
             Logger.server.info(
                 "Elicitation \(elicitationId, privacy: .public) completed for server \(serverID, privacy: .public)"
             )
-            if let i = index(of: serverID) {
-                servers[i].logMessages.append(
+            appendLogMessages(
+                [
                     ServerLogMessage(
                         level: .info,
                         logger: "Companion",
                         data: .string("Elicitation completed: \(elicitationId)")
-                    ))
-            }
+                    )
+                ], serverID: serverID)
+        }
+    }
+
+    /// The most messages that a server's log keeps.
+    static let maxLogMessages = 500
+
+    private func appendLogMessages(_ messages: [ServerLogMessage], serverID: String) {
+        guard let i = index(of: serverID) else { return }
+        servers[i].logMessages.append(contentsOf: messages)
+        let overflow = servers[i].logMessages.count - Self.maxLogMessages
+        if overflow > 0 {
+            servers[i].logMessages.removeFirst(overflow)
         }
     }
 

@@ -104,19 +104,64 @@ enum ServerEnvironment {
 ///
 /// A local server's standard error arrives in chunks
 /// that can end in the middle of a line.
-/// The buffer keeps the incomplete part until the rest arrives.
+/// The buffer keeps the incomplete part until the rest arrives,
+/// up to ``maxLineLength`` bytes.
+/// It cuts a longer line at that length, ends it with ``truncationMarker``,
+/// and discards the rest of the line up to the next newline.
 final class StandardErrorLineBuffer: Sendable {
-    private let pending = Mutex(Data())
+    /// The text at the end of a line that the buffer cut.
+    static let truncationMarker = " … [line truncated]"
+
+    /// The most bytes of one line that the buffer keeps.
+    let maxLineLength: Int
+
+    private struct State {
+        var pending = Data()
+        var isDiscarding = false
+    }
+
+    private let state = Mutex(State())
+
+    init(maxLineLength: Int = 8192) {
+        precondition(maxLineLength > 0)
+        self.maxLineLength = maxLineLength
+    }
+
+    /// The number of bytes that wait for the end of a line.
+    var bufferedByteCount: Int {
+        state.withLock { $0.pending.count }
+    }
 
     /// Adds bytes and returns the lines that they complete.
     func append(_ data: Data) -> [String] {
-        pending.withLock { pending in
-            pending.append(data)
+        state.withLock { state in
             var lines: [String] = []
-            while let newline = pending.firstIndex(of: UInt8(ascii: "\n")) {
-                let line = pending[pending.startIndex..<newline]
-                pending.removeSubrange(pending.startIndex...newline)
-                lines.append(Self.text(line))
+            var start = data.startIndex
+            while start < data.endIndex {
+                let newline = data[start...].firstIndex(of: UInt8(ascii: "\n"))
+                let segment = data[start..<(newline ?? data.endIndex)]
+                start = newline.map { data.index(after: $0) } ?? data.endIndex
+
+                if state.isDiscarding {
+                    if newline != nil { state.isDiscarding = false }
+                    continue
+                }
+
+                let room = maxLineLength - state.pending.count
+                if segment.count > room {
+                    state.pending.append(segment.prefix(room))
+                    lines.append(
+                        Self.text(Self.droppingIncompleteScalar(state.pending))
+                            + Self.truncationMarker)
+                    state.pending = Data()
+                    state.isDiscarding = newline == nil
+                } else {
+                    state.pending.append(segment)
+                    if newline != nil {
+                        lines.append(Self.text(state.pending))
+                        state.pending.removeAll(keepingCapacity: true)
+                    }
+                }
             }
             return lines.filter { !$0.isEmpty }
         }
@@ -124,9 +169,10 @@ final class StandardErrorLineBuffer: Sendable {
 
     /// Returns the incomplete last line, if there is one, and empties the buffer.
     func flush() -> String? {
-        pending.withLock { pending in
-            let line = Self.text(pending)
-            pending.removeAll()
+        state.withLock { state in
+            let line = Self.text(state.pending)
+            state.pending = Data()
+            state.isDiscarding = false
             return line.isEmpty ? nil : line
         }
     }
@@ -135,5 +181,119 @@ final class StandardErrorLineBuffer: Sendable {
         var line = String(decoding: data, as: UTF8.self)
         if line.hasSuffix("\r") { line.removeLast() }
         return line
+    }
+
+    /// Removes a UTF-8 sequence that a cut left incomplete at the end of `data`.
+    private static func droppingIncompleteScalar(_ data: Data) -> Data {
+        var end = data.endIndex
+        var continuationBytes = 0
+        while end > data.startIndex, continuationBytes < 3,
+            data[data.index(before: end)] & 0xC0 == 0x80
+        {
+            end = data.index(before: end)
+            continuationBytes += 1
+        }
+        guard end > data.startIndex else { return data }
+        let lead = data[data.index(before: end)]
+        let length: Int
+        switch lead {
+        case 0xF0...: length = 4
+        case 0xE0...: length = 3
+        case 0xC0...: length = 2
+        default: length = 1
+        }
+        return length > continuationBytes + 1 ? data[..<data.index(before: end)] : data
+    }
+}
+
+/// Reads a local server's standard error and delivers its lines in batches.
+///
+/// The reader takes data from the pipe as soon as it arrives,
+/// so a server never blocks on a full pipe.
+/// Lines wait in a queue until the previous batch has been delivered.
+/// The queue holds at most ``maxPendingLines`` lines;
+/// when it is full, the reader drops the oldest lines and counts them.
+final class StandardErrorReader: Sendable {
+    /// Lines that the reader delivers together.
+    struct Batch: Sendable, Equatable {
+        var lines: [String]
+        /// The number of lines dropped before these lines because the queue was full.
+        var droppedLineCount: Int
+    }
+
+    /// The most lines that wait for delivery.
+    let maxPendingLines: Int
+
+    /// The pipe to use as the server's standard error.
+    ///
+    /// Pass the pipe itself, not its write end, to `Process`,
+    /// so that the process closes Companion's copy of the write end when it launches
+    /// and the reader sees the end of the stream when the server exits.
+    let pipe = Pipe()
+    private let buffer: StandardErrorLineBuffer
+    private let signals: AsyncStream<Void>
+    private let signal: AsyncStream<Void>.Continuation
+
+    private struct State {
+        var lines: [String] = []
+        var droppedLineCount = 0
+        var deliveryTask: Task<Void, Never>?
+    }
+
+    private let state = Mutex(State())
+
+    init(maxLineLength: Int = 8192, maxPendingLines: Int = 500) {
+        precondition(maxPendingLines > 0)
+        self.maxPendingLines = maxPendingLines
+        buffer = StandardErrorLineBuffer(maxLineLength: maxLineLength)
+        (signals, signal) = AsyncStream.makeStream(
+            of: Void.self, bufferingPolicy: .bufferingNewest(1))
+    }
+
+    /// Starts reading the pipe and calls `deliver` with each batch, in order.
+    ///
+    /// The reader does not call `deliver` again until the previous call returns.
+    func start(deliver: @escaping @Sendable (Batch) async -> Void) {
+        pipe.fileHandleForReading.readabilityHandler = { [self] fileHandle in
+            let data = fileHandle.availableData
+            if data.isEmpty {
+                fileHandle.readabilityHandler = nil
+                enqueue(buffer.flush().map { [$0] } ?? [])
+                signal.finish()
+            } else {
+                enqueue(buffer.append(data))
+            }
+        }
+
+        let task = Task { [self] in
+            for await _ in signals {
+                if let batch = takeBatch() { await deliver(batch) }
+            }
+            if let batch = takeBatch() { await deliver(batch) }
+        }
+        state.withLock { $0.deliveryTask = task }
+    }
+
+    private func enqueue(_ lines: [String]) {
+        guard !lines.isEmpty else { return }
+        state.withLock { state in
+            state.lines.append(contentsOf: lines)
+            let overflow = state.lines.count - maxPendingLines
+            if overflow > 0 {
+                state.lines.removeFirst(overflow)
+                state.droppedLineCount += overflow
+            }
+        }
+        signal.yield()
+    }
+
+    private func takeBatch() -> Batch? {
+        state.withLock { state in
+            guard !state.lines.isEmpty || state.droppedLineCount > 0 else { return nil }
+            let batch = Batch(lines: state.lines, droppedLineCount: state.droppedLineCount)
+            state.lines = []
+            state.droppedLineCount = 0
+            return batch
+        }
     }
 }

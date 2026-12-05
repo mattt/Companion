@@ -1,4 +1,5 @@
 import Foundation
+import Synchronization
 import Testing
 
 @testable import Companion
@@ -89,5 +90,144 @@ struct StandardErrorLineBufferTests {
         #expect(buffer.append(Data("EY\r\nstarting\n\npartial".utf8)) == ["Missing API_KEY", "starting"])
         #expect(buffer.flush() == "partial")
         #expect(buffer.flush() == nil)
+    }
+
+    @Test func cutsALongLineAndDiscardsTheRestUntilTheNextNewline() {
+        let buffer = StandardErrorLineBuffer(maxLineLength: 16)
+        let chunk = Data(repeating: UInt8(ascii: "x"), count: 64 * 1024)
+
+        #expect(
+            buffer.append(chunk)
+                == [String(repeating: "x", count: 16) + StandardErrorLineBuffer.truncationMarker])
+        for _ in 0..<16 {
+            #expect(buffer.append(chunk) == [])
+            #expect(buffer.bufferedByteCount == 0)
+        }
+        #expect(buffer.append(Data("end of long line\nnext\npartial".utf8)) == ["next"])
+        #expect(buffer.bufferedByteCount == "partial".utf8.count)
+        #expect(buffer.flush() == "partial")
+    }
+
+    @Test func keepsALineOfExactlyTheMaximumLength() {
+        let buffer = StandardErrorLineBuffer(maxLineLength: 4)
+        #expect(buffer.append(Data("ab".utf8)) == [])
+        #expect(buffer.append(Data("cd".utf8)) == [])
+        #expect(buffer.append(Data("\nefghi\n".utf8)) == [
+            "abcd", "efgh" + StandardErrorLineBuffer.truncationMarker,
+        ])
+    }
+
+    @Test func cutsALongLineAtACharacterBoundary() {
+        let buffer = StandardErrorLineBuffer(maxLineLength: 5)
+        #expect(
+            buffer.append(Data("abcdé\n".utf8))
+                == ["abcd" + StandardErrorLineBuffer.truncationMarker])
+    }
+}
+
+@Suite("Standard error reader", .timeLimit(.minutes(1)))
+struct StandardErrorReaderTests {
+    @Test func drainsABurstOfShortLinesWhileDeliveryIsBlocked() async throws {
+        let reader = StandardErrorReader(maxPendingLines: 100)
+        let recorder = BatchRecorder()
+        recorder.isBlocked = true
+        reader.start(deliver: recorder.deliver)
+
+        // 10,000 lines are larger than the pipe's buffer,
+        // so the writes finish only if the reader keeps draining the pipe
+        // while the first batch waits for delivery.
+        let lineCount = 10_000
+        let text = (0..<lineCount).map { "line \($0)\n" }.joined()
+        try reader.pipe.fileHandleForWriting.write(contentsOf: Data(text.utf8))
+        try reader.pipe.fileHandleForWriting.close()
+
+        try await waitUntil("the first batch arrives") { recorder.batches.count == 1 }
+        recorder.isBlocked = false
+        try await waitUntil("the last line arrives") {
+            recorder.lines.last == "line \(lineCount - 1)"
+        }
+
+        let batches = recorder.batches
+        #expect(batches.allSatisfy { $0.lines.count <= 100 })
+        #expect(recorder.droppedLineCount > 0)
+        #expect(recorder.lines.count + recorder.droppedLineCount == lineCount)
+        #expect(recorder.lines == recorder.lines.sorted { lineNumber($0) < lineNumber($1) })
+    }
+
+    @Test func deliversTheLastLineWithoutANewlineAtTheEnd() async throws {
+        let reader = StandardErrorReader()
+        let recorder = BatchRecorder()
+        reader.start(deliver: recorder.deliver)
+
+        try reader.pipe.fileHandleForWriting.write(contentsOf: Data("first\nsecond".utf8))
+        try reader.pipe.fileHandleForWriting.close()
+
+        try await waitUntil("both lines arrive") { recorder.lines == ["first", "second"] }
+    }
+
+    @Test func seesTheEndOfStandardErrorWhenAProcessExits() async throws {
+        let reader = StandardErrorReader()
+        let recorder = BatchRecorder()
+        reader.start(deliver: recorder.deliver)
+
+        // The second line has no newline, so it arrives only at the end of the stream,
+        // which needs the process to close Companion's copy of the write end.
+        let process = Process()
+        process.executableURL = URL(fileURLWithPath: "/bin/sh")
+        process.arguments = ["-c", "printf 'first\\nsecond' >&2"]
+        process.environment = [:]
+        process.standardError = reader.pipe
+        try process.run()
+
+        try await waitUntil("both lines arrive") { recorder.lines == ["first", "second"] }
+    }
+
+    private func lineNumber(_ line: String) -> Int {
+        Int(line.dropFirst("line ".count)) ?? -1
+    }
+}
+
+/// Records the batches that a standard error reader delivers,
+/// and can hold a delivery to act as a busy interface.
+final class BatchRecorder: Sendable {
+    private let state = Mutex<(batches: [StandardErrorReader.Batch], isBlocked: Bool)>(([], false))
+
+    var batches: [StandardErrorReader.Batch] {
+        state.withLock { $0.batches }
+    }
+
+    var lines: [String] {
+        batches.flatMap(\.lines)
+    }
+
+    var droppedLineCount: Int {
+        batches.reduce(0) { $0 + $1.droppedLineCount }
+    }
+
+    var isBlocked: Bool {
+        get { state.withLock { $0.isBlocked } }
+        set { state.withLock { $0.isBlocked = newValue } }
+    }
+
+    @Sendable func deliver(_ batch: StandardErrorReader.Batch) async {
+        state.withLock { $0.batches.append(batch) }
+        while isBlocked {
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+    }
+}
+
+func waitUntil(
+    _ description: String,
+    timeout: Duration = .seconds(10),
+    condition: () -> Bool
+) async throws {
+    let deadline = ContinuousClock.now + timeout
+    while !condition() {
+        if ContinuousClock.now > deadline {
+            Issue.record("Timed out waiting until \(description)")
+            return
+        }
+        try await Task.sleep(for: .milliseconds(10))
     }
 }
