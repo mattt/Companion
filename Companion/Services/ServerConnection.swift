@@ -73,6 +73,11 @@ protocol ServerConnecting: Sendable {
     /// - Parameter attemptID: An identity for this connection attempt,
     ///   which the connection sends with each event from the server's standard error.
     func connect(_ server: Server, attemptID: UUID) async throws -> ServerConnectionResult
+    /// Ends a connection attempt, whether its handshake is pending or it has connected.
+    ///
+    /// A pending `connect` call for the attempt throws `CancellationError`,
+    /// and the attempt's server process and standard error reader stop.
+    func cancelConnection(attemptID: UUID) async
     func disconnect(serverID: String) async
     func testConnection(_ server: Server, settings: ServerConnectionSettings) async throws
     func ping(serverID: String) async throws
@@ -122,6 +127,8 @@ actor MCPServerConnections: ServerConnecting {
         var resourceTemplates: [MCP.Resource.Template] = []
         var progressHandlers: [MCP.ProgressToken: @Sendable (ToolProgress) -> Void] = [:]
         var isConnected = false
+        /// The connection attempt that made this connection.
+        var attemptID: UUID?
 
         init(client: MCP.Client, transport: any MCP.Transport) {
             self.client = client
@@ -129,7 +136,15 @@ actor MCPServerConnections: ServerConnecting {
         }
     }
 
+    /// A connection attempt whose `connect` call has not returned.
+    private final class PendingAttempt {
+        /// The connection, once the attempt has made it, before its handshake ends.
+        var connection: LiveConnection?
+        var isCancelled = false
+    }
+
     private var connections: [String: LiveConnection] = [:]
+    private var pendingAttempts: [UUID: PendingAttempt] = [:]
     private var eventHandler: (@Sendable (ServerEvent) async -> Void)?
 
     private let featureHandler: (any ClientFeatureHandling)?
@@ -155,20 +170,51 @@ actor MCPServerConnections: ServerConnecting {
     }
 
     func connect(_ server: Server, attemptID: UUID) async throws -> ServerConnectionResult {
-        let (connection, result) = try await performConnection(server, attemptID: attemptID)
+        let attempt = PendingAttempt()
+        pendingAttempts[attemptID] = attempt
+        defer { pendingAttempts[attemptID] = nil }
+        // A store that cancels its task before this call starts
+        // can also ask to cancel the attempt before it is registered.
+        try Task.checkCancellation()
 
+        let connection: LiveConnection
+        let result: ServerConnectionResult
         do {
-            try Task.checkCancellation()
+            (connection, result) = try await performConnection(
+                server, attemptID: attemptID, attempt: attempt)
         } catch {
-            await tearDown(connection)
+            // Teardown of a cancelled attempt makes its handshake fail.
+            if attempt.isCancelled { throw CancellationError() }
             throw error
+        }
+
+        if attempt.isCancelled || Task.isCancelled {
+            await tearDown(connection)
+            throw CancellationError()
         }
 
         if let existing = connections[server.id] {
             await tearDown(existing)
         }
+        connection.attemptID = attemptID
         connections[server.id] = connection
         return result
+    }
+
+    func cancelConnection(attemptID: UUID) async {
+        if let attempt = pendingAttempts[attemptID] {
+            attempt.isCancelled = true
+            // Disconnecting the client ends the pending handshake,
+            // which does not stop when its task is cancelled.
+            if let connection = attempt.connection {
+                await tearDown(connection)
+            }
+        } else if let (serverID, connection) = connections.first(where: {
+            $0.value.attemptID == attemptID
+        }) {
+            connections[serverID] = nil
+            await tearDown(connection)
+        }
     }
 
     func disconnect(serverID: String) async {
@@ -178,7 +224,8 @@ actor MCPServerConnections: ServerConnecting {
     }
 
     func testConnection(_ server: Server, settings: ServerConnectionSettings) async throws {
-        let (connection, _) = try await performConnection(server, attemptID: nil, draft: settings)
+        let (connection, _) = try await performConnection(
+            server, attemptID: nil, attempt: nil, draft: settings)
         await tearDown(connection)
     }
 
@@ -515,7 +562,8 @@ actor MCPServerConnections: ServerConnecting {
     /// performs the MCP handshake, and fetches the initial lists.
     /// A failure to fetch one list does not fail the connection.
     private func performConnection(
-        _ server: Server, attemptID: UUID?, draft: ServerConnectionSettings? = nil
+        _ server: Server, attemptID: UUID?, attempt: PendingAttempt?,
+        draft: ServerConnectionSettings? = nil
     ) async throws
         -> (LiveConnection, ServerConnectionResult)
     {
@@ -619,6 +667,16 @@ actor MCPServerConnections: ServerConnecting {
                 }
             )
             connection = LiveConnection(client: client, transport: transport)
+        }
+
+        // Register the connection with its attempt before the handshake,
+        // so that a cancel can stop its process and reader.
+        if let attempt {
+            attempt.connection = connection
+            if attempt.isCancelled {
+                await tearDown(connection)
+                throw CancellationError()
+            }
         }
 
         await registerHandlers(client: client, server: server, draftRoots: draft?.sidecar.roots)

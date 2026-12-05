@@ -321,6 +321,55 @@ struct StandardErrorReaderTests {
     }
 #endif
 
+#if os(macOS)
+    @Suite("Local server connection", .timeLimit(.minutes(1)))
+    struct LocalServerConnectionTests {
+        /// The server writes to its standard error and never answers the MCP handshake,
+        /// so the handshake stays pending after its task is cancelled.
+        @Test func cancelStopsAPendingHandshakeAndItsStandardError() async throws {
+            let connections = MCPServerConnections()
+            let lines = LineRecorder()
+            await connections.setEventHandler { event in
+                if case .standardError(_, _, let messages) = event {
+                    lines.append(messages.map(\.text))
+                }
+            }
+            let server = Companion.Server(
+                name: "Silent",
+                configuration: .init(
+                    stdio: "while :; do echo waiting >&2; sleep 0.05; done"))
+            let attemptID = UUID()
+
+            let hasReturned = Flag()
+            let connecting = Task {
+                defer { hasReturned.set() }
+                return try await connections.connect(server, attemptID: attemptID)
+            }
+            try await waitUntil("the server writes to its standard error") { lines.count > 0 }
+            connecting.cancel()
+            await connections.cancelConnection(attemptID: attemptID)
+
+            try await waitUntil("the connect call returns", timeout: .seconds(5)) {
+                hasReturned.isSet
+            }
+            await #expect(throws: CancellationError.self) { try await connecting.value }
+
+            let count = lines.count
+            try await Task.sleep(for: .milliseconds(300))
+            #expect(lines.count == count)
+        }
+    }
+#endif
+
+/// Records lines of standard error from server events.
+final class LineRecorder: Sendable {
+    private let lines = Mutex<[String]>([])
+
+    var count: Int { lines.withLock { $0.count } }
+
+    func append(_ newLines: [String]) { lines.withLock { $0.append(contentsOf: newLines) } }
+}
+
 /// Records the batches that a standard error reader delivers,
 /// and can hold a delivery to act as a busy interface.
 /// A held delivery ignores cancellation, as a wait for the main actor does.

@@ -182,9 +182,8 @@ final class ServerStore {
     }
 
     func removeServer(id: String) {
-        connectTasks[id]?.cancel()
+        endConnectionAttempt(serverID: id)
         connectTasks[id] = nil
-        connectionAttempts[id] = nil
         refreshTasks[id]?.cancel()
         refreshTasks[id] = nil
         for key in listRefreshTasks.keys where key.hasPrefix("\(id):") {
@@ -270,13 +269,25 @@ final class ServerStore {
     }
 
     func cancelConnect(serverID: String) {
+        endConnectionAttempt(serverID: serverID)
+    }
+
+    /// Ends the server's current connection attempt:
+    /// cancels its task, drops its standard error from the log,
+    /// and asks the connection to stop the attempt's handshake, process, and reader.
+    /// A handshake does not stop when its task is cancelled,
+    /// so the connection must end it.
+    private func endConnectionAttempt(serverID: String) {
         connectTasks[serverID]?.cancel()
+        guard let attemptID = connectionAttempts.removeValue(forKey: serverID) else { return }
+        Task {
+            await connection.cancelConnection(attemptID: attemptID)
+        }
     }
 
     func disconnect(serverID: String) {
-        connectTasks[serverID]?.cancel()
+        endConnectionAttempt(serverID: serverID)
         connectTasks[serverID] = nil
-        connectionAttempts[serverID] = nil
         refreshTasks[serverID]?.cancel()
         refreshTasks[serverID] = nil
         for key in listRefreshTasks.keys where key.hasPrefix("\(serverID):") {
