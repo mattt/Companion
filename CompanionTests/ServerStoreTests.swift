@@ -743,6 +743,58 @@ struct ServerStoreTests {
         }
     }
 
+    @Test func editsDuringStartupKeepTheLatestConnection() async throws {
+        let connection = FakeServerConnection()
+        // Each handshake ends only when the test completes it,
+        // so a superseded handshake can still succeed late.
+        await connection.setHoldsHandshakes(true, cancelEndsHandshake: false)
+        let store = makeStore(connection: connection)
+        try await eventuallyAsync("event handler registered") {
+            await connection.hasEventHandler
+        }
+
+        store.addServer(name: "Slow", configuration: .init(stdio: "first"))
+        let serverID = try #require(store.servers.first).id
+        try await eventuallyAsync("the first handshake starts") {
+            await connection.connectAttemptIDs.count == 1
+        }
+        store.updateServer(id: serverID, name: "Slow", configuration: .init(stdio: "second"))
+        try await eventuallyAsync("the second handshake starts") {
+            await connection.connectAttemptIDs.count == 2
+        }
+        store.updateServer(id: serverID, name: "Slow", configuration: .init(stdio: "third"))
+        try await eventuallyAsync("the third handshake starts") {
+            await connection.connectAttemptIDs.count == 3
+        }
+        let attempts = await connection.connectAttemptIDs
+        #expect(await connection.connectConfigurations.map(\.command) == ["first", "second", "third"])
+
+        // The latest handshake completes first, and the oldest completes last.
+        await connection.completeHandshake(attemptID: attempts[2])
+        try await eventually("the latest connection is active") {
+            store.server(id: serverID)?.status == .connected
+        }
+        await connection.completeHandshake(attemptID: attempts[1])
+        await connection.completeHandshake(attemptID: attempts[0])
+        try await eventuallyAsync("the store ends both late connections") {
+            let cancelled = await connection.cancelledAttemptIDs
+            return cancelled.filter { $0 == attempts[0] }.count == 2
+                && cancelled.filter { $0 == attempts[1] }.count == 2
+        }
+
+        let server = try #require(store.server(id: serverID))
+        #expect(server.status == .connected)
+        #expect(server.isConnecting == false)
+        #expect(server.configuration.command == "third")
+        #expect(await connection.cancelledAttemptIDs.contains(attempts[2]) == false)
+
+        await connection.emit(
+            .standardError(serverID: serverID, attemptID: attempts[0], messages: stderr("old")))
+        await connection.emit(
+            .standardError(serverID: serverID, attemptID: attempts[2], messages: stderr("new")))
+        #expect(store.server(id: serverID)?.logMessages.map(\.text) == ["new"])
+    }
+
     @Test func restartDropsABatchThatWaitsForDelivery() async throws {
         let connection = FakeServerConnection()
         let (store, serverID) = try await connectedStore(connection: connection)

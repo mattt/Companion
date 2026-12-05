@@ -164,7 +164,9 @@ final class ServerStore {
         }
 
         if configurationChanged {
-            connectionAttempts[id] = nil
+            // A pending attempt uses the old configuration, so it ends,
+            // and the saved configuration starts after the disconnect.
+            endConnectionAttempt(serverID: id)
             Task {
                 await connection.disconnect(serverID: id)
                 if let i = index(of: id) {
@@ -183,7 +185,6 @@ final class ServerStore {
 
     func removeServer(id: String) {
         endConnectionAttempt(serverID: id)
-        connectTasks[id] = nil
         refreshTasks[id]?.cancel()
         refreshTasks[id] = nil
         for key in listRefreshTasks.keys where key.hasPrefix("\(id):") {
@@ -226,13 +227,26 @@ final class ServerStore {
 
         connectTasks[serverID] = Task { [weak self] in
             guard let self else { return }
+            let outcome: Result<ServerConnectionResult, any Error>
             do {
-                let result = try await connection.connect(server, attemptID: attemptID)
-                guard !Task.isCancelled, let i = index(of: serverID) else {
-                    await connection.disconnect(serverID: serverID)
-                    finishConnect(serverID: serverID)
-                    return
+                outcome = .success(try await connection.connect(server, attemptID: attemptID))
+            } catch {
+                outcome = .failure(error)
+            }
+
+            // A cancel, disconnect, restart, edit, or removal ended this attempt,
+            // and a later attempt can own the server's state and task.
+            guard connectionAttempts[serverID] == attemptID, let i = index(of: serverID) else {
+                if case .success = outcome {
+                    await connection.cancelConnection(attemptID: attemptID)
                 }
+                return
+            }
+            connectTasks[serverID] = nil
+            servers[i].isConnecting = false
+
+            switch outcome {
+            case .success(let result):
                 servers[i].status = .connected
                 servers[i].availableTools = result.tools
                 servers[i].availablePrompts = result.prompts
@@ -244,32 +258,23 @@ final class ServerStore {
                 servers[i].instructions = result.instructions
                 servers[i].logLevel = AppSettings.defaultLogLevel()
                 servers[i].errorMessage = nil
-                finishConnect(serverID: serverID)
-            } catch is CancellationError {
-                if let i = index(of: serverID) {
-                    servers[i].status = .disconnected
-                    servers[i].errorMessage = nil
-                }
-                finishConnect(serverID: serverID)
-            } catch {
-                if let i = index(of: serverID) {
-                    servers[i].status = .error(error.localizedDescription)
-                    servers[i].errorMessage = error.localizedDescription
-                }
-                finishConnect(serverID: serverID)
+            case .failure(is CancellationError):
+                servers[i].status = .disconnected
+                servers[i].errorMessage = nil
+            case .failure(let error):
+                servers[i].status = .error(error.localizedDescription)
+                servers[i].errorMessage = error.localizedDescription
             }
         }
     }
 
-    private func finishConnect(serverID: String) {
-        if let i = index(of: serverID) {
-            servers[i].isConnecting = false
-        }
-        connectTasks[serverID] = nil
-    }
-
     func cancelConnect(serverID: String) {
         endConnectionAttempt(serverID: serverID)
+        if let i = index(of: serverID) {
+            servers[i].isConnecting = false
+            servers[i].status = .disconnected
+            servers[i].errorMessage = nil
+        }
     }
 
     /// Ends the server's current connection attempt:
@@ -277,8 +282,11 @@ final class ServerStore {
     /// and asks the connection to stop the attempt's handshake, process, and reader.
     /// A handshake does not stop when its task is cancelled,
     /// so the connection must end it.
+    /// The ended task no longer changes the server's state,
+    /// so a new attempt can start at once.
     private func endConnectionAttempt(serverID: String) {
         connectTasks[serverID]?.cancel()
+        connectTasks[serverID] = nil
         guard let attemptID = connectionAttempts.removeValue(forKey: serverID) else { return }
         Task {
             await connection.cancelConnection(attemptID: attemptID)
@@ -287,7 +295,6 @@ final class ServerStore {
 
     func disconnect(serverID: String) {
         endConnectionAttempt(serverID: serverID)
-        connectTasks[serverID] = nil
         refreshTasks[serverID]?.cancel()
         refreshTasks[serverID] = nil
         for key in listRefreshTasks.keys where key.hasPrefix("\(serverID):") {
@@ -342,7 +349,7 @@ final class ServerStore {
     }
 
     func restart(serverID: String) {
-        connectionAttempts[serverID] = nil
+        endConnectionAttempt(serverID: serverID)
         Task {
             await connection.disconnect(serverID: serverID)
             if let i = index(of: serverID) {
