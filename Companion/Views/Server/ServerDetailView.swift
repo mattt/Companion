@@ -107,6 +107,14 @@ struct ServerDetailView: View {
                         onCancel: { store.cancelConnect(serverID: serverID) },
                         onEdit: { store.presentEditServer(server) }
                     )
+
+                    // Shows why a local server failed to start, from its standard error.
+                    if !server.logMessages.isEmpty {
+                        Divider()
+                        ServerLogView(server: server)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .padding()
+                    }
                 }
             }
             .toolbar {

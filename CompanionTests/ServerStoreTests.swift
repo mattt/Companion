@@ -12,8 +12,21 @@ actor FakeServerConnection: ServerConnecting {
     var connectDelay: Duration = .zero
     var tools: [MCP.Tool]
     var completionValues: [String] = ["alpha", "alpine"]
+    /// Lines that the fake reports as standard error while it connects.
+    var startupStandardError: [String] = []
 
     private(set) var connectCalls: [String] = []
+    private(set) var connectAttemptIDs: [UUID] = []
+    private(set) var connectConfigurations: [Companion.Server.Configuration] = []
+    private(set) var cancelledAttemptIDs: [UUID] = []
+    /// Whether a handshake waits until the test completes it.
+    /// A held handshake ignores task cancellation, as the MCP SDK's handshake does.
+    var holdsHandshakes = false
+    /// Whether `cancelConnection` ends a held handshake, as the live connection does.
+    var cancelEndsHandshake = true
+    private var heldHandshakes: [UUID: CheckedContinuation<ServerConnectionResult, any Error>] =
+        [:]
+    var heldAttemptIDs: Set<UUID> { Set(heldHandshakes.keys) }
     private(set) var disconnectCalls: [String] = []
     private(set) var testCalls: [(server: Companion.Server, settings: ServerConnectionSettings)] = []
     private(set) var cancelledTest = false
@@ -23,16 +36,16 @@ actor FakeServerConnection: ServerConnecting {
     private(set) var unsubscribedURIs: [String] = []
     private(set) var rootsChangedCalls: [String] = []
 
-    private var eventHandler: (@Sendable (ServerEvent) -> Void)?
+    private var eventHandler: (@Sendable (ServerEvent) async -> Void)?
 
     var hasEventHandler: Bool { eventHandler != nil }
 
-    func setEventHandler(_ handler: (@Sendable (ServerEvent) -> Void)?) async {
+    func setEventHandler(_ handler: (@Sendable (ServerEvent) async -> Void)?) async {
         eventHandler = handler
     }
 
-    func emit(_ event: ServerEvent) {
-        eventHandler?(event)
+    func emit(_ event: ServerEvent) async {
+        await eventHandler?(event)
     }
 
     init(result: ServerConnectionResult = .stub) {
@@ -43,9 +56,41 @@ actor FakeServerConnection: ServerConnecting {
     func setConnectDelay(_ delay: Duration) { connectDelay = delay }
     func setConnectError(_ error: (any Error)?) { connectError = error }
     func setTools(_ tools: [MCP.Tool]) { self.tools = tools }
+    func setStartupStandardError(_ lines: [String]) { startupStandardError = lines }
+    func setHoldsHandshakes(_ holds: Bool, cancelEndsHandshake: Bool = true) {
+        holdsHandshakes = holds
+        self.cancelEndsHandshake = cancelEndsHandshake
+    }
 
-    func connect(_ server: Companion.Server) async throws -> ServerConnectionResult {
+    /// Completes a held handshake with the stub result.
+    func completeHandshake(attemptID: UUID) {
+        heldHandshakes.removeValue(forKey: attemptID)?.resume(returning: result)
+    }
+
+    func cancelConnection(attemptID: UUID) async {
+        cancelledAttemptIDs.append(attemptID)
+        if cancelEndsHandshake {
+            heldHandshakes.removeValue(forKey: attemptID)?.resume(throwing: CancellationError())
+        }
+    }
+
+    func connect(_ server: Companion.Server, attemptID: UUID) async throws
+        -> ServerConnectionResult
+    {
         connectCalls.append(server.id)
+        connectAttemptIDs.append(attemptID)
+        connectConfigurations.append(server.configuration)
+        if !startupStandardError.isEmpty {
+            let batch = StandardErrorReader.Batch(lines: startupStandardError, droppedLineCount: 0)
+            await emit(
+                .standardError(
+                    serverID: server.id, attemptID: attemptID, messages: batch.logMessages))
+        }
+        if holdsHandshakes {
+            return try await withCheckedThrowingContinuation { continuation in
+                heldHandshakes[attemptID] = continuation
+            }
+        }
         if connectDelay > .zero {
             try await Task.sleep(for: connectDelay)
         }
@@ -399,6 +444,49 @@ struct ServerStoreTests {
         #expect(failed.isConnecting == false)
     }
 
+    @Test func connectFailureKeepsStandardErrorInTheLog() async throws {
+        let connection = FakeServerConnection()
+        await connection.setStartupStandardError(["Missing API_KEY"])
+        await connection.setConnectError(
+            NSError(
+                domain: "Fake", code: 1,
+                userInfo: [NSLocalizedDescriptionKey: "boom"]))
+        let store = makeStore(connection: connection)
+        try await eventuallyAsync("event handler registered") {
+            await connection.hasEventHandler
+        }
+
+        store.addServer(name: "Bad", configuration: .init(stdio: "nope"))
+        let server = try #require(store.servers.first)
+        try await eventually("server reports error") {
+            store.server(id: server.id)?.errorMessage == "boom"
+        }
+
+        let failed = try #require(store.server(id: server.id))
+        #expect(failed.logMessages.map(\.text) == ["Missing API_KEY"])
+        #expect(failed.logMessages.first?.logger == "stderr")
+        #expect(failed.showsLog)
+        #expect(!failed.acceptsLogLevel)
+    }
+
+    @Test func logLevelNeedsAConnectedServerWithMCPLogging() {
+        var server = Companion.Server(name: "Log", configuration: .init(stdio: "log-server"))
+        #expect(!server.showsLog)
+
+        server.logMessages = [
+            ServerLogMessage(level: .info, logger: "stderr", data: .string("starting"))
+        ]
+        server.status = .connected
+        #expect(server.showsLog)
+        #expect(!server.acceptsLogLevel)
+
+        server.capabilities = MCP.Server.Capabilities(logging: .init())
+        #expect(server.acceptsLogLevel)
+
+        server.status = .disconnected
+        #expect(!server.acceptsLogLevel)
+    }
+
     @Test func cancellingOneConnectDoesNotCancelAnother() async throws {
         let connection = FakeServerConnection()
         await connection.setConnectDelay(.seconds(1))
@@ -543,6 +631,210 @@ struct ServerStoreTests {
         let message = try #require(store.server(id: serverID)?.logMessages.first)
         #expect(message.level == .warning)
         #expect(message.text == "careful")
+    }
+
+    @Test func logKeepsTheWarningAboutDroppedStandardError() async throws {
+        let connection = FakeServerConnection()
+        let (store, serverID) = try await connectedStore(connection: connection)
+        let limit = ServerStore.maxLogMessages
+
+        // Ten lines are delivered, and then 2,000 lines arrive at once,
+        // more than the queue holds.
+        var queue = StandardErrorQueue(maxLines: limit)
+        queue.append((0..<10).map { "early \($0)" })
+        let firstBatch = queue.takeBatch()
+        let first = try #require(firstBatch)
+        queue.append((0..<2_000).map { "line \($0)" })
+        let overflowBatch = queue.takeBatch()
+        let overflow = try #require(overflowBatch)
+        #expect(overflow.logMessages.count == limit)
+        #expect(overflow.lines.count + overflow.droppedLineCount == 2_000)
+
+        let attemptID = try #require(await connection.connectAttemptIDs.last)
+        for batch in [first, overflow] {
+            await connection.emit(
+                .standardError(
+                    serverID: serverID, attemptID: attemptID, messages: batch.logMessages))
+        }
+
+        let log = try #require(store.server(id: serverID)?.logMessages)
+        #expect(log.count == limit)
+        #expect(log.first?.logger == "Companion")
+        #expect(log.first?.level == .warning)
+        #expect(log.first?.text.hasPrefix("Skipped \(overflow.droppedLineCount) lines") == true)
+        #expect(log.dropFirst().first?.text == "line \(overflow.droppedLineCount)")
+        #expect(log.last?.text == "line 1999")
+    }
+
+    @Test func replacementDuringAPendingHandshakeDropsTheOldStandardError() async throws {
+        let connection = FakeServerConnection()
+        await connection.setConnectDelay(.seconds(30))
+        let store = makeStore(connection: connection)
+        try await eventuallyAsync("event handler registered") {
+            await connection.hasEventHandler
+        }
+
+        store.addServer(name: "Slow", configuration: .init(stdio: "slow-server"))
+        let oldServer = try #require(store.servers.first)
+        try await eventuallyAsync("the first attempt starts") {
+            await connection.connectAttemptIDs.count == 1
+        }
+
+        // The old handshake is still pending when the server is removed and added again.
+        store.removeServer(id: oldServer.id)
+        store.addServer(name: "Slow", configuration: .init(stdio: "slow-server"))
+        let newServer = try #require(store.servers.first)
+        #expect(newServer.id == oldServer.id)
+        try await eventuallyAsync("the second attempt starts") {
+            await connection.connectAttemptIDs.count == 2
+        }
+        let attempts = await connection.connectAttemptIDs
+
+        await connection.emit(
+            .standardError(
+                serverID: newServer.id, attemptID: attempts[0], messages: stderr("old")))
+        await connection.emit(
+            .standardError(
+                serverID: newServer.id, attemptID: attempts[1], messages: stderr("new")))
+
+        #expect(store.server(id: newServer.id)?.logMessages.map(\.text) == ["new"])
+        store.disconnect(serverID: newServer.id)
+    }
+
+    @Test func cancelEndsAHandshakeThatIgnoresCancellation() async throws {
+        let connection = FakeServerConnection()
+        await connection.setHoldsHandshakes(true)
+        let store = makeStore(connection: connection)
+        try await eventuallyAsync("event handler registered") {
+            await connection.hasEventHandler
+        }
+
+        store.addServer(name: "Slow", configuration: .init(stdio: "slow-server"))
+        let serverID = try #require(store.servers.first).id
+        try await eventuallyAsync("the handshake starts") {
+            await connection.heldAttemptIDs.count == 1
+        }
+        let attempt = try #require(await connection.connectAttemptIDs.first)
+
+        store.cancelConnect(serverID: serverID)
+        try await eventuallyAsync("the connection ends the attempt") {
+            await connection.cancelledAttemptIDs == [attempt]
+        }
+        try await eventually("the server is disconnected") {
+            let server = store.server(id: serverID)
+            return server?.status == .disconnected && server?.isConnecting == false
+        }
+
+        // A line that the server writes after the cancel does not reach the log.
+        await connection.emit(
+            .standardError(serverID: serverID, attemptID: attempt, messages: stderr("late")))
+        #expect(store.server(id: serverID)?.logMessages.isEmpty == true)
+
+        // The server can connect again.
+        store.connect(serverID: serverID)
+        try await eventuallyAsync("a new handshake starts") {
+            await connection.heldAttemptIDs.count == 1
+        }
+        let newAttempt = try #require(await connection.connectAttemptIDs.last)
+        #expect(newAttempt != attempt)
+        await connection.completeHandshake(attemptID: newAttempt)
+        try await eventually("the server connects") {
+            store.server(id: serverID)?.status == .connected
+        }
+    }
+
+    @Test func editsDuringStartupKeepTheLatestConnection() async throws {
+        let connection = FakeServerConnection()
+        // Each handshake ends only when the test completes it,
+        // so a superseded handshake can still succeed late.
+        await connection.setHoldsHandshakes(true, cancelEndsHandshake: false)
+        let store = makeStore(connection: connection)
+        try await eventuallyAsync("event handler registered") {
+            await connection.hasEventHandler
+        }
+
+        store.addServer(name: "Slow", configuration: .init(stdio: "first"))
+        let serverID = try #require(store.servers.first).id
+        try await eventuallyAsync("the first handshake starts") {
+            await connection.connectAttemptIDs.count == 1
+        }
+        store.updateServer(id: serverID, name: "Slow", configuration: .init(stdio: "second"))
+        try await eventuallyAsync("the second handshake starts") {
+            await connection.connectAttemptIDs.count == 2
+        }
+        store.updateServer(id: serverID, name: "Slow", configuration: .init(stdio: "third"))
+        try await eventuallyAsync("the third handshake starts") {
+            await connection.connectAttemptIDs.count == 3
+        }
+        let attempts = await connection.connectAttemptIDs
+        #expect(await connection.connectConfigurations.map(\.command) == ["first", "second", "third"])
+
+        // The latest handshake completes first, and the oldest completes last.
+        await connection.completeHandshake(attemptID: attempts[2])
+        try await eventually("the latest connection is active") {
+            store.server(id: serverID)?.status == .connected
+        }
+        await connection.completeHandshake(attemptID: attempts[1])
+        await connection.completeHandshake(attemptID: attempts[0])
+        try await eventuallyAsync("the store ends both late connections") {
+            let cancelled = await connection.cancelledAttemptIDs
+            return cancelled.filter { $0 == attempts[0] }.count == 2
+                && cancelled.filter { $0 == attempts[1] }.count == 2
+        }
+
+        let server = try #require(store.server(id: serverID))
+        #expect(server.status == .connected)
+        #expect(server.isConnecting == false)
+        #expect(server.configuration.command == "third")
+        #expect(await connection.cancelledAttemptIDs.contains(attempts[2]) == false)
+
+        await connection.emit(
+            .standardError(serverID: serverID, attemptID: attempts[0], messages: stderr("old")))
+        await connection.emit(
+            .standardError(serverID: serverID, attemptID: attempts[2], messages: stderr("new")))
+        #expect(store.server(id: serverID)?.logMessages.map(\.text) == ["new"])
+    }
+
+    @Test func restartDropsABatchThatWaitsForDelivery() async throws {
+        let connection = FakeServerConnection()
+        let (store, serverID) = try await connectedStore(connection: connection)
+        let oldAttempt = try #require(await connection.connectAttemptIDs.last)
+
+        // The batch is on its way to the main actor when the restart begins.
+        let lateBatch = Task {
+            await connection.emit(
+                .standardError(serverID: serverID, attemptID: oldAttempt, messages: stderr("old")))
+        }
+        store.restart(serverID: serverID)
+        await lateBatch.value
+
+        try await eventuallyAsync("the new attempt starts") {
+            await connection.connectAttemptIDs.count == 2
+        }
+        try await eventually("the server reconnects") {
+            store.server(id: serverID)?.status == .connected
+        }
+        let newAttempt = try #require(await connection.connectAttemptIDs.last)
+        await connection.emit(
+            .standardError(serverID: serverID, attemptID: newAttempt, messages: stderr("new")))
+
+        #expect(store.server(id: serverID)?.logMessages.map(\.text) == ["new"])
+    }
+
+    @Test func disconnectDropsStandardErrorFromTheEndedAttempt() async throws {
+        let connection = FakeServerConnection()
+        let (store, serverID) = try await connectedStore(connection: connection)
+        let attempt = try #require(await connection.connectAttemptIDs.last)
+
+        store.disconnect(serverID: serverID)
+        await connection.emit(
+            .standardError(serverID: serverID, attemptID: attempt, messages: stderr("late")))
+
+        #expect(store.server(id: serverID)?.logMessages.isEmpty == true)
+    }
+
+    private func stderr(_ line: String) -> [ServerLogMessage] {
+        [ServerLogMessage(level: .info, logger: "stderr", data: .string(line))]
     }
 
     @Test func resourceUpdatedEventMarksResourceAndReadClearsIt() async throws {

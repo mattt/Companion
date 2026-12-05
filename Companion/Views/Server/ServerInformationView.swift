@@ -240,7 +240,7 @@ struct ServerInformationView: View {
             #endif
 
             // Server Log
-            if server.capabilities?.logging != nil {
+            if server.showsLog {
                 ServerLogView(server: server)
                     .frame(maxWidth: .infinity, alignment: .leading)
                     .padding()

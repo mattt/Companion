@@ -33,6 +33,11 @@ enum ServerEvent: Sendable {
     case resourcesListChanged(serverID: String)
     case resourceUpdated(serverID: String, uri: String)
     case logMessage(serverID: String, message: ServerLogMessage)
+    /// Messages that Companion makes from a local server's standard error.
+    ///
+    /// `attemptID` identifies the connection attempt that launched the server.
+    /// `ServerStore` adds the messages only while that attempt is current.
+    case standardError(serverID: String, attemptID: UUID, messages: [ServerLogMessage])
     case elicitationCompleted(serverID: String, elicitationId: String)
 }
 
@@ -57,9 +62,22 @@ struct ToolProgress: Sendable {
 /// it asks the connection type to connect, disconnect, and call.
 /// Tests can substitute a fake that conforms to this protocol.
 protocol ServerConnecting: Sendable {
-    func setEventHandler(_ handler: (@Sendable (ServerEvent) -> Void)?) async
+    /// Sets the function that handles server events.
+    ///
+    /// A connection waits for the handler to return before it sends the next event
+    /// from the same source, so events cannot pile up faster than they are handled.
+    func setEventHandler(_ handler: (@Sendable (ServerEvent) async -> Void)?) async
 
-    func connect(_ server: Server) async throws -> ServerConnectionResult
+    /// Connects to a server.
+    ///
+    /// - Parameter attemptID: An identity for this connection attempt,
+    ///   which the connection sends with each event from the server's standard error.
+    func connect(_ server: Server, attemptID: UUID) async throws -> ServerConnectionResult
+    /// Ends a connection attempt, whether its handshake is pending or it has connected.
+    ///
+    /// A pending `connect` call for the attempt throws `CancellationError`,
+    /// and the attempt's server process and standard error reader stop.
+    func cancelConnection(attemptID: UUID) async
     func disconnect(serverID: String) async
     func testConnection(_ server: Server, settings: ServerConnectionSettings) async throws
     func ping(serverID: String) async throws
@@ -101,6 +119,7 @@ actor MCPServerConnections: ServerConnecting {
         let transport: any MCP.Transport
         #if os(macOS)
             var process: Process?
+            var standardError: StandardErrorReader?
         #endif
         var tools: [MCP.Tool] = []
         var prompts: [MCP.Prompt] = []
@@ -108,6 +127,8 @@ actor MCPServerConnections: ServerConnecting {
         var resourceTemplates: [MCP.Resource.Template] = []
         var progressHandlers: [MCP.ProgressToken: @Sendable (ToolProgress) -> Void] = [:]
         var isConnected = false
+        /// The connection attempt that made this connection.
+        var attemptID: UUID?
 
         init(client: MCP.Client, transport: any MCP.Transport) {
             self.client = client
@@ -115,8 +136,16 @@ actor MCPServerConnections: ServerConnecting {
         }
     }
 
+    /// A connection attempt whose `connect` call has not returned.
+    private final class PendingAttempt {
+        /// The connection, once the attempt has made it, before its handshake ends.
+        var connection: LiveConnection?
+        var isCancelled = false
+    }
+
     private var connections: [String: LiveConnection] = [:]
-    private var eventHandler: (@Sendable (ServerEvent) -> Void)?
+    private var pendingAttempts: [UUID: PendingAttempt] = [:]
+    private var eventHandler: (@Sendable (ServerEvent) async -> Void)?
 
     private let featureHandler: (any ClientFeatureHandling)?
     private let keychain: KeychainStore
@@ -132,29 +161,60 @@ actor MCPServerConnections: ServerConnecting {
         self.settingsStore = settingsStore
     }
 
-    func setEventHandler(_ handler: (@Sendable (ServerEvent) -> Void)?) {
+    func setEventHandler(_ handler: (@Sendable (ServerEvent) async -> Void)?) {
         eventHandler = handler
     }
 
-    private func emit(_ event: ServerEvent) {
-        eventHandler?(event)
+    private func emit(_ event: ServerEvent) async {
+        await eventHandler?(event)
     }
 
-    func connect(_ server: Server) async throws -> ServerConnectionResult {
-        let (connection, result) = try await performConnection(server)
+    func connect(_ server: Server, attemptID: UUID) async throws -> ServerConnectionResult {
+        let attempt = PendingAttempt()
+        pendingAttempts[attemptID] = attempt
+        defer { pendingAttempts[attemptID] = nil }
+        // A store that cancels its task before this call starts
+        // can also ask to cancel the attempt before it is registered.
+        try Task.checkCancellation()
 
+        let connection: LiveConnection
+        let result: ServerConnectionResult
         do {
-            try Task.checkCancellation()
+            (connection, result) = try await performConnection(
+                server, attemptID: attemptID, attempt: attempt)
         } catch {
-            await tearDown(connection)
+            // Teardown of a cancelled attempt makes its handshake fail.
+            if attempt.isCancelled { throw CancellationError() }
             throw error
+        }
+
+        if attempt.isCancelled || Task.isCancelled {
+            await tearDown(connection)
+            throw CancellationError()
         }
 
         if let existing = connections[server.id] {
             await tearDown(existing)
         }
+        connection.attemptID = attemptID
         connections[server.id] = connection
         return result
+    }
+
+    func cancelConnection(attemptID: UUID) async {
+        if let attempt = pendingAttempts[attemptID] {
+            attempt.isCancelled = true
+            // Disconnecting the client ends the pending handshake,
+            // which does not stop when its task is cancelled.
+            if let connection = attempt.connection {
+                await tearDown(connection)
+            }
+        } else if let (serverID, connection) = connections.first(where: {
+            $0.value.attemptID == attemptID
+        }) {
+            connections[serverID] = nil
+            await tearDown(connection)
+        }
     }
 
     func disconnect(serverID: String) async {
@@ -164,7 +224,8 @@ actor MCPServerConnections: ServerConnecting {
     }
 
     func testConnection(_ server: Server, settings: ServerConnectionSettings) async throws {
-        let (connection, _) = try await performConnection(server, draft: settings)
+        let (connection, _) = try await performConnection(
+            server, attemptID: nil, attempt: nil, draft: settings)
         await tearDown(connection)
     }
 
@@ -318,13 +379,27 @@ actor MCPServerConnections: ServerConnecting {
         return connection
     }
 
-    private func tearDown(_ connection: LiveConnection) async {
+    /// Ends a connection and stops its server process.
+    ///
+    /// - Parameter waitingForStandardError: Whether to wait briefly for
+    ///   the last lines of a local server's standard error,
+    ///   so that the log can show why a connection failed.
+    private func tearDown(_ connection: LiveConnection, waitingForStandardError: Bool = false)
+        async
+    {
         connection.isConnected = false
         await connection.client.disconnect()
         await connection.transport.disconnect()
         #if os(macOS)
             if let process = connection.process, process.isRunning {
                 process.terminate()
+            }
+            if let reader = connection.standardError {
+                if waitingForStandardError {
+                    await reader.close(afterWaitingUpTo: .seconds(1))
+                } else {
+                    reader.close()
+                }
             }
         #endif
     }
@@ -455,10 +530,41 @@ actor MCPServerConnections: ServerConnecting {
         }
     }
 
+    #if os(macOS)
+        /// Returns a reader that adds each line a local server writes
+        /// to its standard error to the server's log, in order.
+        private func standardErrorReader(serverID: String, attemptID: UUID) -> StandardErrorReader {
+            let reader = StandardErrorReader()
+            reader.start { [weak self, weak reader] batch in
+                guard let reader else { return }
+                await self?.deliverStandardError(
+                    batch, serverID: serverID, attemptID: attemptID, from: reader)
+            }
+            return reader
+        }
+
+        /// Sends a batch to the server's log unless teardown has closed its reader.
+        ///
+        /// The store also checks `attemptID` when it adds the messages,
+        /// which covers a batch that is still on its way when the attempt ends.
+        private func deliverStandardError(
+            _ batch: StandardErrorReader.Batch, serverID: String, attemptID: UUID,
+            from reader: StandardErrorReader
+        ) async {
+            guard !reader.isClosed else { return }
+            await emit(
+                .standardError(
+                    serverID: serverID, attemptID: attemptID, messages: batch.logMessages))
+        }
+    #endif
+
     /// Creates a client and transport for the server configuration,
     /// performs the MCP handshake, and fetches the initial lists.
     /// A failure to fetch one list does not fail the connection.
-    private func performConnection(_ server: Server, draft: ServerConnectionSettings? = nil) async throws
+    private func performConnection(
+        _ server: Server, attemptID: UUID?, attempt: PendingAttempt?,
+        draft: ServerConnectionSettings? = nil
+    ) async throws
         -> (LiveConnection, ServerConnectionResult)
     {
         Logger.connection.info("Connecting to server '\(server.name, privacy: .public)'")
@@ -492,64 +598,34 @@ actor MCPServerConnections: ServerConnecting {
         switch server.configuration.transportType {
         case .stdio:
             #if os(macOS)
-                let command = server.configuration.command ?? ""
-                let args = server.configuration.arguments ?? []
-                var env = ProcessInfo.processInfo.environment
-
-                let homePath = FileManager.default.homeDirectoryForCurrentUser.path
-                env["PATH"] = [
-                    "/opt/homebrew/opt/postgresql@17/bin",
-                    "/opt/homebrew/bin",
-                    "/opt/homebrew/sbin",
-                    "/opt/homebrew/opt/asdf/libexec/bin",
-                    "/usr/local/bin",
-                    "/usr/bin",
-                    "/bin",
-                    "/usr/sbin",
-                    "/sbin",
-                    "/usr/local/sbin",
-                    "/opt/local/bin",
-                    "/opt/local/sbin",
-                    "\(homePath)/.local/bin",
-                    "\(homePath)/.cargo/bin",
-                    "\(homePath)/.asdf/shims",
-                    "\(homePath)/.pyenv/shims",
-                    "\(homePath)/.rbenv/shims",
-                    "\(homePath)/.bun/bin",
-                ].joined(separator: ":")
-
-                if let customEnv = server.configuration.env {
-                    for (key, value) in customEnv {
-                        env[key] = value
-                    }
+                // A server's standard error goes to its log, where a server that fails
+                // at launch, such as for a missing variable, can explain why.
+                // A draft connection test has no log of its own, so its output is discarded.
+                let standardError = attemptID.map {
+                    standardErrorReader(serverID: server.id, attemptID: $0)
+                }
+                let launched: LocalServerProcess
+                do {
+                    launched = try LocalServerProcess.launch(
+                        command: server.configuration.command ?? "",
+                        arguments: server.configuration.arguments ?? [],
+                        serverEnvironment: server.configuration.env,
+                        standardError: standardError
+                    )
+                } catch {
+                    standardError?.close()
+                    throw error
                 }
 
-                let shellCommand =
-                    args.isEmpty ? command : "\(command) \(args.joined(separator: " "))"
-
-                let process = Process()
-                let stdInPipe = Pipe()
-                let stdOutPipe = Pipe()
-
-                process.executableURL = URL(fileURLWithPath: "/bin/sh")
-                process.arguments = ["-c", shellCommand]
-                process.environment = env
-                process.currentDirectoryURL = URL(
-                    fileURLWithPath: FileManager.default.currentDirectoryPath)
-                process.standardInput = stdInPipe
-                process.standardOutput = stdOutPipe
-                process.standardError = Pipe()
-
                 let input = FileDescriptor(
-                    rawValue: stdOutPipe.fileHandleForReading.fileDescriptor)
+                    rawValue: launched.standardOutput.fileHandleForReading.fileDescriptor)
                 let output = FileDescriptor(
-                    rawValue: stdInPipe.fileHandleForWriting.fileDescriptor)
+                    rawValue: launched.standardInput.fileHandleForWriting.fileDescriptor)
 
                 transport = StdioTransport(input: input, output: output)
                 connection = LiveConnection(client: client, transport: transport)
-                connection.process = process
-
-                try process.run()
+                connection.process = launched.process
+                connection.standardError = standardError
             #else
                 throw ServerConnectionError.stdioNotSupported
             #endif
@@ -591,6 +667,16 @@ actor MCPServerConnections: ServerConnecting {
                 }
             )
             connection = LiveConnection(client: client, transport: transport)
+        }
+
+        // Register the connection with its attempt before the handshake,
+        // so that a cancel can stop its process and reader.
+        if let attempt {
+            attempt.connection = connection
+            if attempt.isCancelled {
+                await tearDown(connection)
+                throw CancellationError()
+            }
         }
 
         await registerHandlers(client: client, server: server, draftRoots: draft?.sidecar.roots)
@@ -665,7 +751,7 @@ actor MCPServerConnections: ServerConnecting {
             Logger.connection.error(
                 "Connection failed for '\(server.name, privacy: .public)': \(error.localizedDescription, privacy: .public)"
             )
-            await tearDown(connection)
+            await tearDown(connection, waitingForStandardError: true)
             throw error
         }
     }
@@ -703,6 +789,29 @@ actor MCPServerConnections: ServerConnecting {
             authorizationDelegate: OAuthBrowserPresenter()
         )
         return OAuthAuthorizer(configuration: configuration, tokenStorage: tokenStorage)
+    }
+}
+
+// MARK: - Standard error
+
+extension StandardErrorReader.Batch {
+    /// The server log messages for the batch,
+    /// with a warning first when the reader dropped lines.
+    var logMessages: [ServerLogMessage] {
+        var messages: [ServerLogMessage] = []
+        if droppedLineCount > 0 {
+            let lines = droppedLineCount == 1 ? "line" : "lines"
+            messages.append(
+                ServerLogMessage(
+                    level: .warning, logger: "Companion",
+                    data: .string(
+                        "Skipped \(droppedLineCount) \(lines) of standard error that arrived faster than the log could show them."
+                    )))
+        }
+        for line in lines {
+            messages.append(ServerLogMessage(level: .info, logger: "stderr", data: .string(line)))
+        }
+        return messages
     }
 }
 

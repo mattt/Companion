@@ -1,8 +1,11 @@
 import MCP
 import SwiftUI
 
-/// Shows log messages a server sends with `notifications/message`,
+/// Shows log messages a server sends with `notifications/message`
+/// and lines a local server writes to its standard error,
 /// with a control for the minimum level the server should send.
+/// The control applies only to MCP messages,
+/// so it is enabled only for a connected server that supports MCP logging.
 struct ServerLogView: View {
     let server: Server
 
@@ -30,6 +33,7 @@ struct ServerLogView: View {
                 }
                 .labelsHidden()
                 .fixedSize()
+                .disabled(!server.acceptsLogLevel)
 
                 CopyButton(isDisabled: server.logMessages.isEmpty) {
                     ServerLogMessage.plainText(for: server.logMessages)
